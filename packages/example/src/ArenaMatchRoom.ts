@@ -85,7 +85,7 @@ export class ArenaMatchRoom extends Room {
     ping: (client: Client, t: unknown) => { client.send("pong", { t: Number(t) || 0, s: Date.now() }); },
   };
 
-  onCreate(options: { node: any }) {
+  onCreate(options: { node: any; monitor?: { playerA: string; playerB: string; matchDetails: string } }) {
     this.node = options?.node;
     // nobody may find this room by matchmaking: seats are reserved by the queue
     this.setPrivate(true);
@@ -93,6 +93,11 @@ export class ArenaMatchRoom extends Room {
     this.setMetadata({
       game: "fort_conquer", a: this.node?.a?.name, b: this.node?.b?.name, stage: this.node?.stage,
       players: `${who("a")} vs ${who("b")}`,
+      // the /monitor room list's columns (app.config.ts): each player, and
+      // why they were paired (the queue's rule, or the friend room + prize)
+      playerA: options?.monitor?.playerA ?? who("a"),
+      playerB: options?.monitor?.playerB ?? who("b"),
+      matchDetails: options?.monitor?.matchDetails ?? (this.node?.friendly ? "Friend room" : ""),
     });
     this.publishStatus();
   }

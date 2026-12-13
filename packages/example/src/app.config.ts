@@ -25,6 +25,24 @@ import { MyRoom } from "./MyRoom.ts";
 // per match (created by the queue — never joined by matchmaking).
 import { ArenaQueueRoom } from "./ArenaQueueRoom.ts";
 import { ArenaMatchRoom } from "./ArenaMatchRoom.ts";
+import { mountSocial } from "./social/routes.ts";
+import { mountBackup } from "./backup/routes.ts";
+import { socialStoreFromEnv, MemoryStore } from "./social/SocialStore.ts";
+
+/* Fort Conquerors' friends (src/social, POST /social/*): kept in the game's
+ * Firebase database when FIREBASE_SERVICE_ACCOUNT + FIREBASE_DATABASE_URL
+ * are set, else in memory (lost on restart). Started at load so the first
+ * call does not pay for the connection. */
+/* Fort Conquerors' save backup (src/backup): mounted with the express app
+ * below, and written out in full before the server shuts down. */
+let backup: ReturnType<typeof mountBackup> | null = null;
+
+const socialStore = socialStoreFromEnv().then(({ store }) => store, (err) => {
+  // socialStoreFromEnv already falls back to memory; this is only a last guard
+  // so a rejected promise can never crash the process (and matchmaking with it)
+  console.error("[social] store failed:", err);
+  return new MemoryStore();
+});
 
 auth.oauth.addProvider("discord", {
   key: "799645393566695465",
@@ -313,15 +331,29 @@ export const server = config({
     app.use("/playground", monitorGuard("Colyseus playground"), playground());
     // the arena rooms put who is in them into their metadata
     // (ArenaQueueRoom/ArenaMatchRoom#publish*): shown here as columns
+    // the room list (index page): asked for, 2026-12 — a match row shows
+    // each player and WHY they were paired (ArenaQueueRoom#matchRule, or the
+    // friend room's code and prize); the queue row shows its status
     app.use("/monitor", monitorGuard("Colyseus monitor"), monitor({
       columns: [
-        "roomId", "name", "clients", "maxClients",
-        { metadata: "players" }, { metadata: "status" }, { metadata: "stage" },
-        "locked", "elapsedTime",
+        "roomId", "name", { metadata: "status" }, "locked", "elapsedTime",
+        { metadata: "playerA" }, { metadata: "playerB" }, { metadata: "matchDetails" },
       ],
     }));
     app.get("/express", (_, res) => res.json({ message: "Hello World" }));
+    mountSocial(app, socialStore);
+    // the save backup (src/backup): phones send it here, this server writes
+    // it to Firebase a little later — and all of it before shutting down
+    backup = mountBackup(app);
     app.use(auth.prefix, auth.routes({}));
+  },
+
+  initializeGameServer: (gameServer) => {
+    // a deploy or restart: every backup still waiting is written BEFORE the
+    // rooms are drained (that can take a while), and again after, for
+    // anything a phone sent meanwhile
+    gameServer.onBeforeShutdown(async () => { await backup?.flushAll(); });
+    gameServer.onShutdown(async () => { await backup?.flushAll(); backup?.stop(); });
   },
 
   beforeListen: async () => {

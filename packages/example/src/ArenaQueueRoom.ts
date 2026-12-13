@@ -78,9 +78,15 @@ const TICK_MS = 500;
 export type ArenaStats = Record<string, number>;
 
 export interface ArenaEntry {
+  /** the portrait the player wears (game data/Avatars.js); 1, the free
+   *  lion, for an app from before avatars */
+  avatar: number;
   name: string; level: number; fortPower: number; mineralLevel: number | null;
   stage: number; squad: string; proto: number;
   stats: ArenaStats;
+  /** the player's friends id (src/social), which the other phone's "Add
+   *  Friend" asks by; absent from an older app */
+  friendId?: string;
 }
 
 interface Waiting {
@@ -173,6 +179,51 @@ export const matchKeys = (e: ArenaEntry) => ({
   minerLevel: e.mineralLevel ?? (Number.isFinite(e.stats.minerLevel) ? e.stats.minerLevel : null),
 });
 
+const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
+const signed = (n: number) => (n > 0 ? `+${fmt(n)}` : n < 0 ? `−${fmt(-n)}` : "0");
+
+/** One side of a match on the monitor's room list: "Hamza · Lv 9 · S 42 · M 60 · FP 3,000". */
+export function playerLine(e: ArenaEntry): string {
+  const miner = matchKeys(e).minerLevel;
+  return [e.name || "(no name)", `Lv ${e.level}`, `S ${e.stage}`, ...(miner != null ? [`M ${miner}`] : []), `FP ${fmt(e.fortPower)}`].join(" · ");
+}
+
+/**
+ * Why `pickOpponent` paired these two, in words, for the monitor. It walks
+ * the same tiers in the same order, so it names the tier that made the match
+ * (a lower tier is only reached when nobody was inside the tiers above it):
+ *   "Rule 1 · stage: same stage (31)"
+ *   "Rule 2 · miner level: 60 vs 63 (±5); no stage within ±5"
+ *   "Rule 3 · fort power: 4,500 vs 6,000 (+1,500, up to +2,000 above); no stage or miner level near"
+ */
+export function matchRule(a: ArenaEntry, b: ArenaEntry): string {
+  const ka = matchKeys(a), kb = matchKeys(b);
+  const ds = Math.abs(ka.stage - kb.stage);
+  if (ds <= STAGE_WINDOW) {
+    return ds === 0 ? `Rule 1 · stage: same stage (${ka.stage})`
+      : `Rule 1 · stage: ${ka.stage} vs ${kb.stage} (${ds} apart, within ±${STAGE_WINDOW})`;
+  }
+  const noStage = `no stage within ±${STAGE_WINDOW}`;
+  if (ka.minerLevel != null && kb.minerLevel != null) {
+    const dm = Math.abs(ka.minerLevel - kb.minerLevel);
+    if (dm <= MINER_WINDOW) {
+      return (dm === 0 ? `Rule 2 · miner level: same miner level (${ka.minerLevel})`
+        : `Rule 2 · miner level: ${ka.minerLevel} vs ${kb.minerLevel} (${dm} apart, within ±${MINER_WINDOW})`) + `; ${noStage}`;
+    }
+  }
+  const why = ka.minerLevel == null || kb.minerLevel == null
+    ? `${noStage}, miner level unknown (older app)` : `no stage within ±${STAGE_WINDOW} or miner level within ±${MINER_WINDOW}`;
+  const d = kb.fortPower - ka.fortPower;
+  const fp = d === 0 ? `same fort power (${fmt(ka.fortPower)})`
+    : `${fmt(ka.fortPower)} vs ${fmt(kb.fortPower)} (${signed(d)}, within ${d > 0 ? "+" : "−"}${fmt(POWER_WINDOW)})`;
+  return `Rule 3 · fort power: ${fp}; ${why}`;
+}
+
+/** A friend-room match on the monitor: its code and its prize. */
+export function friendRoomLine(code: string | undefined, prize: RoomPrize | null): string {
+  return `Friend room ${code ?? "?"} · ${prize ? `prize ${fmt(prize.amount)} ${prize.currency}` : "no prize (friendly)"}`;
+}
+
 /** "Hamza (S 42 · FP 3000)" — how a player reads on the monitor. */
 /** "Hamza (S 42 · M 60 · FP 3000 · W 6 L 4 D 2 Left 1)" — how a player
  *  reads on the monitor. The arena record shows only for an app that sends
@@ -204,12 +255,14 @@ function cleanStats(o: any): ArenaStats {
 export function cleanEntry(o: any): ArenaEntry {
   const e = {
     name: String(o?.name ?? "").slice(0, 24),
+    avatar: int(o?.avatar, 1, 999, 1),
     level: int(o?.level, 1, 9999, 1),
     fortPower: int(o?.fortPower, 0, 1e9, 0),
     mineralLevel: o?.mineralLevel == null ? null : int(o.mineralLevel, 1, 999, 10),
     stage: int(o?.stage, 1, 100000, 1),
     squad: typeof o?.squad === "string" ? o.squad.slice(0, 20000) : "[]",
     proto: int(o?.proto, 0, 999, 0),
+    ...(typeof o?.friendId === "string" && /^[A-Za-z0-9_-]{16,40}$/.test(o.friendId) ? { friendId: o.friendId } : {}),
   };
   // an older app sends no stats: rebuild what it did send, so a rule can
   // always read stats.fortPower / .level / .stage / .minerLevel
@@ -355,8 +408,13 @@ export class ArenaQueueRoom extends Room {
     a.paired = b.paired = true;
     const side = (w: Waiting) => ({
       uid: w.client.sessionId,
-      name: w.entry.name, level: w.entry.level, fortPower: w.entry.fortPower,
+      name: w.entry.name, avatar: w.entry.avatar, level: w.entry.level, fortPower: w.entry.fortPower,
       mineralLevel: w.entry.mineralLevel, squad: w.entry.squad,
+      // the phone's profile numbers (signed in, record, badges, board rank…):
+      // the other phone shows them when its player taps this one's portrait
+      stats: w.entry.stats,
+      // the friends id "Add Friend" asks by (only when the phone sent one)
+      ...(w.entry.friendId ? { friendId: w.entry.friendId } : {}),
     });
     const node = {
       a: side(a), b: side(b),
@@ -368,7 +426,16 @@ export class ArenaQueueRoom extends Room {
       ...(prize ? { prize } : {}),
     };
     try {
-      const room = await matchMaker.createRoom("fc_arena", { node });
+      // for the /monitor room list only (the phones never see it)
+      // (never allowed to stop a match: a failure only leaves the columns short)
+      let monitor: { playerA: string; playerB: string; matchDetails: string } | undefined;
+      try {
+        monitor = {
+          playerA: playerLine(a.entry), playerB: playerLine(b.entry),
+          matchDetails: friendly ? friendRoomLine(a.code, prize) : matchRule(a.entry, b.entry),
+        };
+      } catch (err) { console.error("[arena queue] monitor columns:", err); }
+      const room = await matchMaker.createRoom("fc_arena", { node, monitor });
       for (const [w, s] of [[a, "a"], [b, "b"]] as const) {
         const seat = await matchMaker.reserveSeatFor(room, { side: s });
         w.reply = { seat, side: s, matchId: room.roomId, node };
