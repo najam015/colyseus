@@ -35,6 +35,8 @@ await assert.rejects(social.hello("a/b/../../codes".padEnd(20, "x"), SECRET("x")
 // requests
 let r = await social.request(ann, SECRET("ann"), "nope1234");
 assert.equal(r.outcome, "not_found");
+assert.equal((await social.request(ann, SECRET("ann"), undefined)).outcome, "not_found", "no code: nobody (was a 500)");
+assert.equal((await social.request(ann, SECRET("ann"), "")).outcome, "not_found");
 assert.equal((await social.request(ann, SECRET("ann"), a.code)).outcome, "self");
 r = await social.request(ann, SECRET("ann"), b.code.toLowerCase());
 assert.equal(r.outcome, "sent", "lower case is fine");

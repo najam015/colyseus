@@ -138,7 +138,11 @@ export class Social {
   async request(id: unknown, secret: unknown, code: unknown, to?: unknown): Promise<StateReply> {
     const [me, rec] = await this.#auth(id, secret);
     if (to != null && (typeof to !== "string" || !ID_RE.test(to))) throw new SocialError(400, "bad_to");
-    const target = to != null ? (to as string) : await this.store.codeOwner(normalizeCode(code));
+    const typed = normalizeCode(code);
+    // an empty or malformed code is nobody's (an empty one would read the
+    // whole codes/ table from Firebase)
+    const codeOk = typed.length === CODE_LENGTH && [...typed].every((ch) => CODE_ALPHABET.includes(ch));
+    const target = to != null ? (to as string) : codeOk ? await this.store.codeOwner(typed) : null;
     if (!target || !(await this.store.player(target))) return this.#state(me, rec, "not_found");
     if (target === me) return this.#state(me, rec, "self");
     const [mine, theirs, myIn, myOut, theirIn] = await Promise.all([

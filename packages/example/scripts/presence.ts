@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { LocalPresence } from "@colyseus/core";
-import { PresenceHub, STALE_MS, statusTopic, eventTopic, SOCIAL_PROTO } from "../src/social/SocialRoom.ts";
+import { PresenceHub, STALE_MS, statusTopic, eventTopic, SOCIAL_PROTO, INVITE_GAP_MS } from "../src/social/SocialRoom.ts";
 import { Social } from "../src/social/Social.ts";
 import { MemoryStore } from "../src/social/SocialStore.ts";
 
@@ -76,55 +76,89 @@ if (server) {
   await post("respond", { id: ann, secret: SECRET("a"), from: bob, accept: true });
 
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  /* leave() is not awaited, as the app does not: behind Render's proxy the
+   * close reply never reaches the client, so its promise never settles —
+   * the server sees the leave at once all the same. */
+  const leave = (r: any) => { r.leave().catch(() => {}); };
+  /** Waits for `ok()` (a remote server is a few hundred ms away), up to 8 s. */
+  const until = async (ok: () => boolean, what: string) => {
+    for (const end = Date.now() + 8000; !ok();) {
+      if (Date.now() > end) assert.fail(`timed out: ${what}`);
+      await wait(50);
+    }
+  };
+  /* A refused join rejects with 4002 straight from the server; behind a proxy
+   * (Render) the code can arrive as 1006 and the SDK keeps retrying, so the
+   * join never settles. Either way it must never come back joined. */
+  const refused = (p: Promise<any>) => Promise.race([
+    p.then((r) => { r.leave?.(); return false; }, () => true), wait(10_000).then(() => true)]);
+  assert.ok(await refused(new Client(server).joinOrCreate("fc_social", { id: ann, secret: SECRET("wrong"), proto: SOCIAL_PROTO })), "a wrong secret is refused");
+  assert.ok(await refused(new Client(server).joinOrCreate("fc_social", { id: ann, secret: SECRET("a"), proto: 999 })), "another protocol is refused");
+
   async function open(id: string, secret: string) {
-    const got: Record<string, any[]> = { state: [], presence: [], st: [], changed: [] };
+    const got: Record<string, any[]> = { state: [], presence: [], st: [], changed: [], invite: [], invite_reply: [] };
     const room = await new Client(server!).joinOrCreate("fc_social", { id, secret, proto: SOCIAL_PROTO, profile: { name: id.slice(0, 4) } });
     for (const k of Object.keys(got)) room.onMessage(k, (m: any) => got[k].push(m));
-    await wait(300);
+    await until(() => got.presence.length > 0, "the first statuses");
     return { room, got };
   }
 
-  await assert.rejects(new Client(server).joinOrCreate("fc_social", { id: ann, secret: SECRET("wrong"), proto: SOCIAL_PROTO }), "a wrong secret is refused");
-  await assert.rejects(new Client(server).joinOrCreate("fc_social", { id: ann, secret: SECRET("a"), proto: 999 }), "another protocol is refused");
 
   const A = await open(ann, SECRET("a"));
   assert.equal(A.got.state[0]?.friends?.[0]?.id, bob, "the friends state on join");
   assert.equal(A.got.presence.at(-1)?.[bob]?.s, "offline", "Bob is not here yet");
 
   const B = await open(bob, SECRET("b"));
-  await wait(300);
   assert.equal(B.got.presence.at(-1)?.[ann]?.s, "online", "Bob sees Ann online");
-  assert.equal(A.got.st.at(-1)?.s, "online", "Ann hears Bob come online");
+  await until(() => A.got.st.at(-1)?.s === "online", "Ann hears Bob come online");
 
   B.room.send("status", "playing");
-  await wait(300);
-  assert.equal(A.got.st.at(-1)?.s, "playing", "and go into a battle");
+  await until(() => A.got.st.at(-1)?.s === "playing", "and go into a battle");
+
+  // a challenge, and its answer
+  A.room.send("invite", { to: ID(`z${tag}`), code: "123456" });          // not a friend
+  A.room.send("invite", { to: bob, code: "12ab56" });                   // not a room code
+  A.room.send("invite", { to: bob, code: "123456", prize: { currency: "coins", amount: 500 }, extra: "x" });
+  await until(() => B.got.invite.length >= 1, "Bob is challenged");
+  await wait(500);
+  assert.equal(B.got.invite.length, 1, "only the good one arrives");
+  assert.deepEqual(B.got.invite[0], { from: ann, name: ann.slice(0, 4), avatar: 1, level: 1, code: "123456", prize: { currency: "coins", amount: 500 } });
+  B.room.send("invite_reply", { to: ann, code: "123456", answer: "nonsense" });
+  B.room.send("invite_reply", { to: ann, code: "123456", answer: "declined" });
+  await until(() => A.got.invite_reply.length >= 1, "Ann hears the answer");
+  assert.deepEqual(A.got.invite_reply, [{ from: bob, code: "123456", answer: "declined" }]);
+  // a burst of challenges is cut off
+  for (let i = 0; i < 12; i++) A.room.send("invite", { to: bob, code: "654321" });
+  await wait(1500);
+  assert.equal(B.got.invite.length, 1 + 4, "the rest of the burst (5), the first one spent");
 
   // a request made over HTTP reaches the other's open app
   const cat = ID(`c${tag}`);
   await post("hello", { id: cat, secret: SECRET("c"), profile: { name: "Cat" } });
   await post("request", { id: cat, secret: SECRET("c"), code: a0.code });
-  await wait(300);
-  assert.equal(A.got.changed.length, 1, "Ann is told to refresh");
+  await until(() => A.got.changed.length === 1, "Ann is told to refresh");
 
   // removing a friend stops the updates
   await post("remove", { id: ann, secret: SECRET("a"), other: bob });
-  await wait(300);
-  assert.equal(B.got.changed.length, 1, "Bob is told too");
+  await until(() => B.got.changed.length === 1, "Bob is told too");
+  await wait(1500);   // Ann's room re-reads her list
   const before = A.got.st.length;
   B.room.send("status", "online");
-  await wait(300);
+  await wait(1500);
   assert.equal(A.got.st.length, before, "no longer Ann's friend: no status");
 
   await post("respond", { id: ann, secret: SECRET("a"), from: cat, accept: true });
-  await B.room.leave();
+  await until(() => A.got.presence.at(-1)?.[cat] != null, "Ann now follows Cat");
+  await wait(INVITE_GAP_MS + 200);   // the burst above spent Ann's challenges
+  A.room.send("invite", { to: cat, code: "111111" });
+  await until(() => A.got.invite_reply.length === 2, "the server answers for an offline friend");
+  assert.deepEqual(A.got.invite_reply[1], { from: cat, code: "111111", answer: "offline" });
+  leave(B.room);
   const C = await open(cat, SECRET("c"));
-  await wait(200);
   assert.equal(C.got.presence.at(-1)?.[ann]?.s, "online");
-  await A.room.leave();
-  await wait(300);
-  assert.equal(C.got.st.at(-1)?.s, "offline", "Ann closing the app reads offline");
-  await C.room.leave();
+  leave(A.room);
+  await until(() => C.got.st.at(-1)?.s === "offline", "Ann closing the app reads offline");
+  leave(C.room);
   console.log(`presence: live room ok against ${server}`);
 }
 process.exit(0);

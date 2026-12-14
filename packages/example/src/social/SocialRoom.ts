@@ -13,7 +13,16 @@
  *                  "st"        { id, s, at } one friend's status changed
  *                  "changed"   somebody else changed this player's friends or
  *                              requests: ask POST /social/hello again
+ *                  "invite"    { from, name, avatar, level, code, prize }
+ *                              a friend challenges this player to their room
+ *                  "invite_reply" { from, code, answer } the answer to this
+ *                              player's challenge: accepted | declined |
+ *                              expired | offline (from the server: nobody
+ *                              to ask)
  *   client → room  "status"    "online" | "playing"
+ *                  "invite"    { to, code, prize? } challenge friend `to` to
+ *                              friend room `code` (6 digits, already open)
+ *                  "invite_reply" { to, code, answer } answer `to`'s challenge
  *
  * Statuses live in Colyseus presence (in memory now; Redis presence makes
  * them span processes later), NEVER in Firebase: the free plan allows only
@@ -28,7 +37,7 @@
  * each room subscribes once per topic that any of its members watches.
  */
 import { Room, type Client, type Presence, ServerError, CloseCode } from "@colyseus/core";
-import type { Social } from "./Social.ts";
+import { cleanName, type Social } from "./Social.ts";
 
 export const SOCIAL_PROTO = 1;
 export const STATUSES = ["online", "playing"] as const;
@@ -39,6 +48,16 @@ export const STALE_MS = 150_000;
 export const RECONNECT_SECONDS = 20;
 
 const STATUS_KEY = "fc_social:status";
+/** Challenges one app may send: a burst, then one per INVITE_GAP_MS. */
+export const INVITE_BURST = 5;
+export const INVITE_GAP_MS = 6_000;
+export const ANSWERS = ["accepted", "declined", "expired"] as const;
+const ROOM_CODE_RE = /^\d{6}$/;
+const cleanPrize = (p: any) =>
+  p && (p.currency === "coins" || p.currency === "crystals") && Number.isInteger(p.amount) && p.amount > 0 && p.amount <= 1e7
+    ? { currency: p.currency, amount: p.amount } : null;
+const int = (v: unknown, lo: number, hi: number, dflt: number) =>
+  (typeof v === "number" && Number.isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : dflt);
 export const statusTopic = (id: string) => `fc_social:st:${id}`;
 export const eventTopic = (id: string) => `fc_social:ev:${id}`;
 
@@ -88,7 +107,13 @@ export class PresenceHub {
   }
 }
 
-interface Member { id: string; secret: string; status: Status; friends: Set<string> }
+interface Member {
+  id: string; secret: string; status: Status; friends: Set<string>;
+  /** What a challenge shows of this player. */
+  card: { name: string; avatar: number; level: number };
+  /** Challenges left in the burst, refilled one per INVITE_GAP_MS. */
+  tokens: number; tokensAt: number;
+}
 
 let social: Promise<Social> | null = null;
 /** app.config.ts hands the rooms the Social the HTTP routes use. */
@@ -108,6 +133,27 @@ export class SocialRoom extends Room {
       if (!m || !(STATUSES as readonly string[]).includes(s as string) || m.status === s) return;
       m.status = s as Status;
       this.hub.set(m.id, client.sessionId, m.status).catch(() => {});
+    },
+    /** A challenge: only to a friend, only to an open room's code, rate-limited. */
+    invite: async (client: Client, msg: any) => {
+      const m = this.members.get(client.sessionId);
+      const to = msg?.to, code = String(msg?.code ?? "");
+      if (!m || typeof to !== "string" || !m.friends.has(to) || !ROOM_CODE_RE.test(code)) return;
+      const refill = Math.floor((Date.now() - m.tokensAt) / INVITE_GAP_MS);
+      if (refill > 0) { m.tokens = Math.min(INVITE_BURST, m.tokens + refill); m.tokensAt += refill * INVITE_GAP_MS; }
+      if (m.tokens <= 0) return;
+      m.tokens--;
+      const st = (await this.hub.statuses([to]))[to];
+      if (st.s === "offline") { client.send("invite_reply", { from: to, code, answer: "offline" }); return; }
+      this.presence.publish(eventTopic(to), { kind: "invite", from: m.id, ...m.card, code, prize: cleanPrize(msg?.prize) });
+    },
+    /** The answer to a friend's challenge, passed back to their app. */
+    invite_reply: (client: Client, msg: any) => {
+      const m = this.members.get(client.sessionId);
+      const to = msg?.to, code = String(msg?.code ?? ""), answer = msg?.answer;
+      if (!m || typeof to !== "string" || !m.friends.has(to) || !ROOM_CODE_RE.test(code)) return;
+      if (!(ANSWERS as readonly string[]).includes(answer)) return;
+      this.presence.publish(eventTopic(to), { kind: "reply", from: m.id, code, answer });
     },
   };
 
@@ -129,9 +175,14 @@ export class SocialRoom extends Room {
     }
   }
 
-  async onJoin(client: Client) {
+  async onJoin(client: Client, options: any) {
     const { id, secret, state } = client.auth as { id: string; secret: string; state: any };
-    const m: Member = { id, secret, status: "online", friends: new Set() };
+    const p = options?.profile ?? {};
+    const m: Member = {
+      id, secret, status: "online", friends: new Set(),
+      card: { name: cleanName(p.name), avatar: int(p.avatar, 1, 999, 1), level: int(p.level, 1, 1e6, 1) },
+      tokens: INVITE_BURST, tokensAt: Date.now(),
+    };
     this.members.set(client.sessionId, m);
     this.watch(client.sessionId, eventTopic(id), (ev) => this.onChanged(client.sessionId, ev));
     client.send("state", state);
@@ -170,10 +221,20 @@ export class SocialRoom extends Room {
     this.sendTo(sid, "presence", await this.hub.statuses([...next]));
   }
 
-  /** Somebody changed member `sid`'s friends or requests (maybe the member). */
-  private async onChanged(sid: string, ev: { by?: string }) {
+  /** Something for member `sid`: a challenge, an answer to theirs, or a
+   *  change to their friends or requests (maybe their own). */
+  private async onChanged(sid: string, ev: any) {
     const m = this.members.get(sid);
     if (!m) return;
+    if (ev?.kind === "invite") {
+      // from a friend still (the list may have changed since it was sent)
+      if (m.friends.has(ev.from)) { const { kind, ...invite } = ev; this.sendTo(sid, "invite", invite); }
+      return;
+    }
+    if (ev?.kind === "reply") {
+      if (m.friends.has(ev.from)) this.sendTo(sid, "invite_reply", { from: ev.from, code: ev.code, answer: ev.answer });
+      return;
+    }
     try { await this.follow(sid, await (await social!).friendIds(m.id)); } catch { /* next change retries */ }
     if (ev?.by !== m.id) this.sendTo(sid, "changed", true);
   }
