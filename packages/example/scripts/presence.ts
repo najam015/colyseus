@@ -96,7 +96,7 @@ if (server) {
   assert.ok(await refused(new Client(server).joinOrCreate("fc_social", { id: ann, secret: SECRET("a"), proto: 999 })), "another protocol is refused");
 
   async function open(id: string, secret: string) {
-    const got: Record<string, any[]> = { state: [], presence: [], st: [], changed: [], invite: [], invite_reply: [] };
+    const got: Record<string, any[]> = { state: [], presence: [], st: [], changed: [], invite: [], invite_reply: [], hb: [] };
     const room = await new Client(server!).joinOrCreate("fc_social", { id, secret, proto: SOCIAL_PROTO, profile: { name: id.slice(0, 4) } });
     for (const k of Object.keys(got)) room.onMessage(k, (m: any) => got[k].push(m));
     await until(() => got.presence.length > 0, "the first statuses");
@@ -106,6 +106,7 @@ if (server) {
 
   const A = await open(ann, SECRET("a"));
   assert.equal(A.got.state[0]?.friends?.[0]?.id, bob, "the friends state on join");
+  await until(() => A.got.hb.length > 0, "the first heartbeat, on join");
   assert.equal(A.got.presence.at(-1)?.[bob]?.s, "offline", "Bob is not here yet");
 
   const B = await open(bob, SECRET("b"));
@@ -137,10 +138,12 @@ if (server) {
   await post("hello", { id: cat, secret: SECRET("c"), profile: { name: "Cat" } });
   await post("request", { id: cat, secret: SECRET("c"), code: a0.code });
   await until(() => A.got.changed.length === 1, "Ann is told to refresh");
+  await until(() => A.got.state.at(-1)?.incoming?.some((c: any) => c.id === cat), "and is sent the new lists, no fetch needed");
 
   // removing a friend stops the updates
   await post("remove", { id: ann, secret: SECRET("a"), other: bob });
   await until(() => B.got.changed.length === 1, "Bob is told too");
+  await until(() => B.got.state.at(-1)?.friends?.every((c: any) => c.id !== ann), "Bob's pushed list no longer has Ann");
   await wait(1500);   // Ann's room re-reads her list
   const before = A.got.st.length;
   B.room.send("status", "online");

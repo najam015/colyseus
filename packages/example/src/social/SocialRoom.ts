@@ -11,6 +11,9 @@
  *                  "presence"  { [friendId]: { s, at } } every friend's status
  *                              (after join, and after the list changed)
  *                  "st"        { id, s, at } one friend's status changed
+ *                  "hb"        1, every PING_MS: the link is alive
+ *                  "state"     again after any change to their friends or
+ *                              requests (by them or anybody else): the lists, pushed
  *                  "changed"   somebody else changed this player's friends or
  *                              requests: ask POST /social/hello again
  *                  "invite"    { from, name, avatar, level, code, prize }
@@ -44,6 +47,11 @@ export const STATUSES = ["online", "playing"] as const;
 export type Status = (typeof STATUSES)[number] | "offline";
 export const HEARTBEAT_MS = 60_000;
 export const STALE_MS = 150_000;
+/** Every open app hears "hb" this often, so it can tell a connection that
+ *  died without a close (a phone changing network, a WebView frozen behind
+ *  an ad) from a quiet one, and join again. The app arms its check only
+ *  after its first "hb", so an older server never trips it. */
+export const PING_MS = 20_000;
 /** A dropped app's window to come back before its friends see it offline. */
 export const RECONNECT_SECONDS = 20;
 
@@ -161,6 +169,7 @@ export class SocialRoom extends Room {
     this.hub = new PresenceHub(this.presence);
     this.autoDispose = true;
     this.clock.setInterval(() => this.heartbeat(), HEARTBEAT_MS);
+    this.clock.setInterval(() => this.broadcast("hb", 1), PING_MS);
     this.publishCount();
   }
 
@@ -186,6 +195,7 @@ export class SocialRoom extends Room {
     this.members.set(client.sessionId, m);
     this.watch(client.sessionId, eventTopic(id), (ev) => this.onChanged(client.sessionId, ev));
     client.send("state", state);
+    client.send("hb", 1);           // arms the app's liveness check at once
     await this.hub.set(id, client.sessionId, "online");
     await this.follow(client.sessionId, state.friends.map((c: any) => c.id));
     this.publishCount();
@@ -235,7 +245,17 @@ export class SocialRoom extends Room {
       if (m.friends.has(ev.from)) this.sendTo(sid, "invite_reply", { from: ev.from, code: ev.code, answer: ev.answer });
       return;
     }
-    try { await this.follow(sid, await (await social!).friendIds(m.id)); } catch { /* next change retries */ }
+    /* The new lists go down this socket at once ("state", as on join), so
+     * both phones show an accept / decline / remove live, with no HTTP
+     * round trip; "changed" stays for apps that only know to fetch them. */
+    try {
+      const state = await (await social!).hello(m.id, m.secret);
+      if (!this.members.has(sid)) return;
+      this.sendTo(sid, "state", state);
+      await this.follow(sid, state.friends.map((c: any) => c.id));
+    } catch {
+      try { await this.follow(sid, await (await social!).friendIds(m.id)); } catch { /* next change retries */ }
+    }
     if (ev?.by !== m.id) this.sendTo(sid, "changed", true);
   }
 
