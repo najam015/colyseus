@@ -28,6 +28,8 @@ import { ArenaMatchRoom } from "./ArenaMatchRoom.ts";
 import { mountSocial } from "./social/routes.ts";
 import { mountBackup } from "./backup/routes.ts";
 import { socialStoreFromEnv, MemoryStore } from "./social/SocialStore.ts";
+// friends' presence (online / in battle) and live friend-request updates
+import { SocialRoom, PresenceHub, setRoomSocial } from "./social/SocialRoom.ts";
 
 /* Fort Conquerors' friends (src/social, POST /social/*): kept in the game's
  * Firebase database when FIREBASE_SERVICE_ACCOUNT + FIREBASE_DATABASE_URL
@@ -265,6 +267,7 @@ export const server = config({
       sortBy({ clients: -1 }),
     fc_arena_queue: defineRoom(ArenaQueueRoom),
     fc_arena: defineRoom(ArenaMatchRoom),
+    fc_social: defineRoom(SocialRoom),
   },
 
   routes: createRouter({
@@ -341,7 +344,10 @@ export const server = config({
       ],
     }));
     app.get("/express", (_, res) => res.json({ message: "Hello World" }));
-    mountSocial(app, socialStore);
+    const social = mountSocial(app, socialStore);
+    setRoomSocial(social);
+    // a friends change made over HTTP reaches both players' open apps
+    social.then((s) => { s.notify = (ids, by) => new PresenceHub(matchMaker.presence).changed(ids, by); });
     // the save backup (src/backup): phones send it here, this server writes
     // it to Firebase a little later — and all of it before shutting down
     backup = mountBackup(app);

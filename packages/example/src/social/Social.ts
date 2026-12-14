@@ -56,6 +56,10 @@ export class Social {
   store: SocialStore;
   now: () => number;
   rand: () => number;
+  /** Told who a change touched (`ids`) and who made it (`by`), after it is
+   *  stored: the live `fc_social` room (SocialRoom.ts) passes it on to their
+   *  open apps. Never awaited, never allowed to fail a call. */
+  notify: (ids: string[], by: string) => void = () => {};
   constructor(store: SocialStore, now: () => number = Date.now, rand: () => number = Math.random) {
     this.store = store; this.now = now; this.rand = rand;
   }
@@ -113,6 +117,15 @@ export class Social {
     return { outcome, code: rec.code, friends: cards(friends), incoming: cards(inbox), outgoing: cards(outbox) };
   }
 
+  #tell(ids: string[], by: string) {
+    try { this.notify(ids, by); } catch (err) { console.warn("[social] notify failed:", err); }
+  }
+
+  /** The ids of `id`'s friends (for presence: whose status they see). */
+  async friendIds(id: string): Promise<string[]> {
+    return Object.keys(await this.store.map(`friends/${id}`));
+  }
+
   /** Registers / refreshes the caller's card; their state. */
   async hello(id: unknown, secret: unknown, profile?: Profile): Promise<StateReply> {
     const [me, rec] = await this.#auth(id, secret, profile);
@@ -138,6 +151,7 @@ export class Social {
     // they already asked me: adding them back is accepting
     if (myIn[target]) {
       await this.store.update(this.#befriend(me, target));
+      this.#tell([me, target], me);
       return this.#state(me, rec, "accepted");
     }
     if (myOut[target]) return this.#state(me, rec, "already_sent");
@@ -145,6 +159,7 @@ export class Social {
     if (Object.keys(theirIn).length >= MAX_INBOX) return this.#state(me, rec, "their_inbox_full");
     const at = this.now();
     await this.store.update({ [`outbox/${me}/${target}`]: at, [`inbox/${target}/${me}`]: at });
+    this.#tell([me, target], me);
     return this.#state(me, rec, "sent");
   }
 
@@ -156,12 +171,14 @@ export class Social {
     if (!inbox[from]) return this.#state(me, rec, "not_found");
     if (accept !== true) {
       await this.store.update({ [`inbox/${me}/${from}`]: null, [`outbox/${from}/${me}`]: null });
+      this.#tell([me, from], me);
       return this.#state(me, rec, "declined");
     }
     const [mine, theirs] = await Promise.all([this.store.map(`friends/${me}`), this.store.map(`friends/${from}`)]);
     if (Object.keys(mine).length >= MAX_FRIENDS) return this.#state(me, rec, "my_list_full");
     if (Object.keys(theirs).length >= MAX_FRIENDS) return this.#state(me, rec, "their_list_full");
     await this.store.update(this.#befriend(me, from));
+    this.#tell([me, from], me);
     return this.#state(me, rec, "accepted");
   }
 
@@ -173,6 +190,7 @@ export class Social {
       [`friends/${me}/${other}`]: null, [`friends/${other}/${me}`]: null,
       [`outbox/${me}/${other}`]: null, [`inbox/${other}/${me}`]: null,
     });
+    this.#tell([me, other], me);
     return this.#state(me, rec, "removed");
   }
 

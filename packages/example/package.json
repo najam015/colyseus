@@ -11,7 +11,8 @@
     "vite": "vite --config vite.config.ts",
     "vite:build": "vite build --app",
     "test:social": "tsx scripts/social.ts",
-    "test:backup": "tsx scripts/backup.ts"
+    "test:backup": "tsx scripts/backup.ts",
+    "test:presence": "tsx scripts/presence.ts"
   },
   "dependencies": {
     "@colyseus/core": "workspace:^",
