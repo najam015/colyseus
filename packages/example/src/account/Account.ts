@@ -205,7 +205,14 @@ export class Accounts {
     } else if (keep === "account") {
       if (!records || typeof records !== "object" || Array.isArray(records)) throw new AccountError(400, "bad_records");
       for (const path of Object.keys(records)) if (!RECORD_RE.test(path)) throw new AccountError(400, "bad_path");
-      aside = records;
+      // stored in the backup's own shape: { device, profiles: { p1 } } —
+      // Firebase refuses a key with a "/" in it ("profiles/p1")
+      const nested: any = {};
+      for (const [path, rec] of Object.entries<any>(records)) {
+        if (path === "device") nested.device = rec;
+        else (nested.profiles ??= {})[path.slice("profiles/".length)] = rec;
+      }
+      aside = nested;
     } else throw new AccountError(400, "bad_choice");
     if (aside && JSON.stringify(aside).length > MAX_SNAPSHOT_CHARS) throw new AccountError(413, "too_large");
     const now = this.now();

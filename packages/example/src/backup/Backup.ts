@@ -75,6 +75,15 @@ export class MemoryBackupDb implements BackupDb {
   }
   async update(patch: Record<string, unknown>) {
     if (this.fail) throw new Error("memory db: failing on purpose");
+    // as Firebase: no ".", "#", "$", "/", "[" or "]" in a key inside a value
+    const check = (v: unknown, at: string) => {
+      if (!v || typeof v !== "object") return;
+      for (const [k, c] of Object.entries(v as Record<string, unknown>)) {
+        if (/[.#$/[\]]/.test(k)) throw new Error(`memory db: invalid key "${k}" at ${at}`);
+        check(c, `${at}/${k}`);
+      }
+    };
+    for (const [path, value] of Object.entries(patch)) check(value, path);
     this.writes++;
     for (const [path, value] of Object.entries(patch)) {
       const keys = path.split("/"), last = keys.pop()!;

@@ -90,7 +90,13 @@ await accounts.choose(first.session, "phone", null);
 const snaps = Object.values<any>(db.data.accountSnapshots[accId]);
 assert.equal(snaps.length, 1);
 assert.equal(snaps[0].game.profiles.p1.summary.stage, 7);
-await accounts.choose(first.session, "account", { "profiles/p1": { summary: { stage: 2 }, save: "{}" } });
+await accounts.choose(first.session, "account", { device: { summary: {}, save: "{}" }, "profiles/p1": { summary: { stage: 2 }, save: "{}" } });
+{
+  // stored in the backup's shape (Firebase takes no "/" in a key)
+  const kept = Object.values<any>(db.data.accountSnapshots[accId]).find((x) => x.keep === "account");
+  assert.equal(kept.game.profiles.p1.summary.stage, 2);
+  assert.ok(kept.game.device);
+}
 await assert.rejects(accounts.choose(first.session, "account", { "../x": {} }), (e: any) => e.reason === "bad_path");
 await assert.rejects(accounts.choose(first.session, "maybe", null), (e: any) => e.reason === "bad_choice");
 clock += 31 * 86_400_000;
