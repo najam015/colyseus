@@ -26,7 +26,8 @@ import { MyRoom } from "./MyRoom.ts";
 import { ArenaQueueRoom } from "./ArenaQueueRoom.ts";
 import { ArenaMatchRoom } from "./ArenaMatchRoom.ts";
 import { mountSocial } from "./social/routes.ts";
-import { mountBackup } from "./backup/routes.ts";
+import { mountBackup, backupFromEnv } from "./backup/routes.ts";
+import { mountAccount, accountsFromEnv } from "./account/routes.ts";
 import { socialStoreFromEnv, MemoryStore } from "./social/SocialStore.ts";
 // friends' presence (online / in battle) and live friend-request updates
 import { SocialRoom, PresenceHub, setRoomSocial } from "./social/SocialRoom.ts";
@@ -350,7 +351,11 @@ export const server = config({
     social.then((s) => { s.notify = (ids, by) => new PresenceHub(matchMaker.presence).changed(ids, by); });
     // the save backup (src/backup): phones send it here, this server writes
     // it to Firebase a little later — and all of it before shutting down
-    backup = mountBackup(app);
+    // accounts (src/account): optional Google / Apple sign-in; a signed-in
+    // phone's backup is filed under its account
+    const backupReady = backupFromEnv();
+    const accounts = mountAccount(app, accountsFromEnv(backupReady));
+    backup = mountBackup(app, backupReady, accounts);
     app.use(auth.prefix, auth.routes({}));
   },
 

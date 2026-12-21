@@ -7,12 +7,16 @@
  *   POST /backup/grants  { player }             → support's grants
  *   POST /backup/claim   { player, grant }      → marks a grant claimed
  *
- * `player` is the Play Games id. The write-behind timer is started here and
- * stopped by `stop()`; `flushAll()` is what the server calls on shutdown.
+ * `player` is the Play Games id. A signed-in phone sends `{ session }` in
+ * its place (src/account): the backup is then the account's, filed under
+ * `a_{accId}` — an id no phone may send as `player`. The write-behind timer
+ * is started here and stopped by `stop()`; `flushAll()` is what the server
+ * calls on shutdown.
  */
 import { Backup, FirebaseBackupDb, MemoryBackupDb, MAX_BODY_BYTES, TICK_MS } from "./Backup.ts";
 import { adminDatabase } from "../firebaseAdmin.ts";
-import { jsonRoute, makeLimiter } from "../http.ts";
+import { HttpError, jsonRoute, makeLimiter } from "../http.ts";
+import type { Accounts } from "../account/Account.ts";
 
 /** Calls per IP per minute. High on purpose: mobile carriers put many
  *  phones behind one address (carrier NAT), and a refused backup is only
@@ -21,16 +25,30 @@ export const RATE_PER_MINUTE = 1200;
 /** Calls per player per minute (a phone sends at most a few). */
 export const PLAYER_PER_MINUTE = 30;
 
-export function mountBackup(app: any, backupReady: Promise<Backup> = backupFromEnv()) {
+/** Whose backup a call is about: the account's for `{ session }`, else the
+ *  Play Games id — never an account's key sent as a plain id. */
+async function ownerOfCall(b: any, accounts: Promise<Accounts> | null): Promise<unknown> {
+  if (b?.session !== undefined) {
+    if (!accounts) throw new HttpError(503, "unavailable");
+    return (await accounts).owner(b.session);
+  }
+  if (typeof b?.player === "string" && b.player.startsWith("a_")) throw new HttpError(403, "forbidden");
+  return b?.player;
+}
+
+export function mountBackup(app: any, backupReady: Promise<Backup> = backupFromEnv(), accounts: Promise<Accounts> | null = null) {
   const perIp = makeLimiter(RATE_PER_MINUTE, 60_000);
   const perPlayer = makeLimiter(PLAYER_PER_MINUTE, 60_000);
-  const extraLimit = (b: any) => typeof b?.player !== "string" || perPlayer(b.player);
-  const route = (path: string, run: (b: any, backup: Backup) => Promise<unknown> | unknown, maxBody?: number) =>
-    jsonRoute(app, "/backup", path, async (b) => run(b, await backupReady), { perIp, maxBody, extraLimit });
-  route("save", (b, backup) => backup.save(b.player, b.records), MAX_BODY_BYTES);
-  route("load", async (b, backup) => ({ backup: await backup.load(b.player) }));
-  route("grants", async (b, backup) => ({ grants: await backup.grants(b.player) }));
-  route("claim", (b, backup) => backup.claim(b.player, b.grant));
+  const extraLimit = (b: any) => {
+    const who = typeof b?.session === "string" ? b.session : b?.player;
+    return typeof who !== "string" || perPlayer(who);
+  };
+  const route = (path: string, run: (b: any, backup: Backup, owner: unknown) => Promise<unknown> | unknown, maxBody?: number) =>
+    jsonRoute(app, "/backup", path, async (b) => run(b, await backupReady, await ownerOfCall(b, accounts)), { perIp, maxBody, extraLimit });
+  route("save", (b, backup, owner) => backup.save(owner, b.records), MAX_BODY_BYTES);
+  route("load", async (_b, backup, owner) => ({ backup: await backup.load(owner) }));
+  route("grants", async (_b, backup, owner) => ({ grants: await backup.grants(owner) }));
+  route("claim", (b, backup, owner) => backup.claim(owner, b.grant));
 
   let timer: ReturnType<typeof setInterval> | null = null;
   void backupReady.then((backup) => {
