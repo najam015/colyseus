@@ -20,6 +20,15 @@
  *   accountIndex/{provider}/{subKey} accId
  *   accountSessions/{hash}           { accId, provider, platform, createdAt }
  *   accountSnapshots/{accId}/{time}  the game set aside when a player chose between two (30 days)
+ *
+ * MOVED, NOT COPIED (asked for, 2026-12-21): once a phone's game is in the
+ * account, the phone asks `release` to remove its old Play Games record
+ * (pgPlayers/{playGamesId}). Only the SAME game is removed — the same
+ * lineage, or (a record from before lineage) the account's copy names that
+ * Play Games id — and only when the account's copy is at least as far on;
+ * the account's copy is written in the same update that removes it, so
+ * there is never a moment with neither. Anything else answers 409 and the
+ * record stays.
  */
 import { createHash, randomBytes } from "node:crypto";
 import type { BackupDb, Backup } from "../backup/Backup.ts";
@@ -45,6 +54,21 @@ const hashOf = (session: string) => createHash("sha256").update(session).digest(
 /** A provider's id as a database key (Apple's contain dots). */
 const subKey = (sub: string) => b64url(Buffer.from(sub, "utf8"));
 export const ownerOf = (accId: string) => `a_${accId}`;
+/** A Play Games player id (as src/backup checks it). */
+const PLAYER_RE = /^[A-Za-z0-9_:-]{4,64}$/;
+/** A backup record's whole save, parsed (null when it has none). */
+const parseSave = (rec: any) => { try { return JSON.parse(rec?.save ?? "null"); } catch { return null; } };
+/** A backup's furthest profile: [highest stage, battles fought]. */
+function furthest(backup: any): [number, number] {
+  let best: [number, number] = [0, 0];
+  for (const rec of Object.values<any>(backup?.profiles ?? {})) {
+    const s = rec?.summary ?? {};
+    const p: [number, number] = [s.highestStage ?? s.stage ?? 1, (s.battlesWon ?? 0) + (s.battlesLost ?? 0)];
+    if (progressAhead(p, best)) best = p;
+  }
+  return best;
+}
+const progressAhead = (a: [number, number], b: [number, number]) => a[0] > b[0] || (a[0] === b[0] && a[1] > b[1]);
 
 export interface PublicAccount {
   id: string;
@@ -191,6 +215,33 @@ export class Accounts {
     for (const t of Object.keys(old)) if (now - Number(t) > SNAPSHOT_KEEP_MS) patch[`accountSnapshots/${accId}/${t}`] = null;
     if (Object.keys(patch).length) await this.db.update(patch);
     return { ok: true };
+  }
+
+  /** Removes the phone's old Play Games record now that its game is the
+   *  account's (see the header). `{ ok, removed }`, or 409 `not_same_game`
+   *  / `account_behind` when it must stay. */
+  async release(session: unknown, player: unknown) {
+    const { accId } = await this.resolve(session);
+    if (typeof player !== "string" || !PLAYER_RE.test(player) || player.startsWith("a_")) throw new AccountError(400, "bad_player");
+    const owner = ownerOf(accId);
+    const load = (id: string) => (this.backup ? this.backup.load(id) : this.db.get(`pgPlayers/${id}`));
+    const [mine, theirs] = await Promise.all([load(owner), load(player)]);
+    if (!theirs) return { ok: true, removed: false };
+    if (!mine?.device) throw new AccountError(409, "not_same_game");
+    const devA = parseSave(mine.device), devP = parseSave(theirs.device);
+    const lineA = devA?.lineage ?? null, lineP = devP?.lineage ?? null;
+    const same = lineP ? lineA === lineP : devA?.playGamesId === player;
+    if (!same) throw new AccountError(409, "not_same_game");
+    if (progressAhead(furthest(theirs), furthest(mine))) throw new AccountError(409, "account_behind");
+    // the account's copy, whole, in the same write that removes the old one
+    const patch: Record<string, unknown> = { [`pgPlayers/${player}`]: null };
+    if (mine.device) patch[`pgPlayers/${owner}/device`] = mine.device;
+    for (const [k, rec] of Object.entries<any>(mine.profiles ?? {})) patch[`pgPlayers/${owner}/profiles/${k}`] = rec;
+    // nothing still waiting here may bring the old record back
+    this.backup?.pending.delete(player);
+    this.backup?.pending.delete(owner);
+    await this.db.update(patch);
+    return { ok: true, removed: true };
   }
 
   /** Deletes the account: its sign-ins, every session, its cloud copy, its

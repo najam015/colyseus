@@ -125,6 +125,48 @@ await assert.rejects(accounts.owner(first.session), (e: any) => e.reason === "si
 const again = await accounts.signIn({ provider: "google", idToken: gToken("g-1"), platform: "android" });
 assert.equal(again.isNew, true, "signing in after deleting starts a new account");
 
+// moved, not copied: the old Play Games record goes once its game is in the account
+{
+  const rel = await accounts.signIn({ provider: "google", idToken: gToken("g-release"), platform: "android" });
+  const owner = await accounts.owner(rel.session);
+  const rec = (lineage: string | null, stage: number, pg: string | null = null) => ({
+    device: { summary: {}, save: JSON.stringify({ lineage, playGamesId: pg }) },
+    "profiles/p1": { summary: { stage, highestStage: stage, battlesWon: stage }, save: "{}" },
+  });
+  // the same game, further on in the account: moved (the copy still only waiting here)
+  backup.save("pgOld1", rec("L1", 5));
+  await backup.flush({ all: true });
+  backup.save(owner, rec("L1", 7));
+  assert.deepEqual(await accounts.release(rel.session, "pgOld1"), { ok: true, removed: true });
+  assert.equal(db.data.pgPlayers.pgOld1, undefined, "the old record is gone");
+  assert.equal(JSON.parse(db.data.pgPlayers[owner].device.save).lineage, "L1", "the account's copy was written with it");
+  assert.equal(db.data.pgPlayers[owner].profiles.p1.summary.stage, 7);
+  await backup.flush({ all: true });
+  assert.equal(db.data.pgPlayers.pgOld1, undefined, "nothing waiting brings it back");
+  // already gone: nothing to do
+  assert.deepEqual(await accounts.release(rel.session, "pgOld1"), { ok: true, removed: false });
+  // another game: kept
+  backup.save("pgOther", rec("L2", 3));
+  await backup.flush({ all: true });
+  await rejects(accounts.release(rel.session, "pgOther"), "not_same_game");
+  assert.ok(db.data.pgPlayers.pgOther);
+  // the same game but further on under Play Games: kept
+  backup.save("pgAhead", rec("L1", 30));
+  await backup.flush({ all: true });
+  await rejects(accounts.release(rel.session, "pgAhead"), "account_behind");
+  assert.ok(db.data.pgPlayers.pgAhead);
+  // a record from before lineage: moved only when the account's copy names that id
+  backup.save("pgNoLine", rec(null, 4));
+  await backup.flush({ all: true });
+  await rejects(accounts.release(rel.session, "pgNoLine"), "not_same_game");
+  backup.save(owner, rec("L1", 7, "pgNoLine"));
+  assert.deepEqual(await accounts.release(rel.session, "pgNoLine"), { ok: true, removed: true });
+  // never an account's own copy, never a bad id, never without a session
+  await rejects(accounts.release(rel.session, owner), "bad_player");
+  await rejects(accounts.release(rel.session, "x"), "bad_player");
+  await rejects(accounts.release("s1.nope", "pgOther"), "signed_out");
+}
+
 // the refresh-token cipher
 const cipher = tokenCipher("ab".repeat(32))!;
 assert.equal(cipher.open(cipher.seal("apple-refresh")), "apple-refresh");

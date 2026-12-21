@@ -8,6 +8,7 @@
  *   POST /account/signout { session }                            → { ok }
  *   POST /account/choose  { session, keep: "phone"|"account", records? } → { ok }
  *   POST /account/delete  { session }                            → { ok }
+ *   POST /account/release { session, player }                   → { ok, removed } (409: kept)
  *
  * A session that is not (or no longer) valid answers 401 `signed_out` — the
  * only answer on which a phone forgets its sign-in; anything else (offline,
@@ -39,6 +40,7 @@ export function mountAccount(app: any, ready: Promise<Accounts>) {
   route("signout", (b, a) => a.signOut(b.session));
   route("choose", (b, a) => a.choose(b.session, b.keep, b.records), MAX_BODY_BYTES);
   route("delete", (b, a) => a.remove(b.session));
+  route("release", (b, a) => a.release(b.session, b.player));
   return ready;
 }
 
