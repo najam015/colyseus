@@ -263,7 +263,11 @@ export class Accounts {
       [`pgPlayers/${owner}`]: null,
       [`pgGrants/${owner}`]: null,
       [`accountSnapshots/${accId}`]: null,
+      // its invite code and who joined with it (src/referral); the hashes
+      // in referralUsed stay, so a sign-in never claims an invite twice
+      [`referrals/${accId}`]: null,
     };
+    if (typeof acc.referral?.code === "string") patch[`referralCodes/${acc.referral.code}`] = null;
     for (const [provider, link] of Object.entries<any>(acc.providers ?? {})) {
       if (link?.sub) patch[`accountIndex/${provider}/${subKey(link.sub)}`] = null;
     }

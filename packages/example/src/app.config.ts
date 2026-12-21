@@ -28,6 +28,7 @@ import { ArenaMatchRoom } from "./ArenaMatchRoom.ts";
 import { mountSocial } from "./social/routes.ts";
 import { mountBackup, backupFromEnv } from "./backup/routes.ts";
 import { mountAccount, accountsFromEnv } from "./account/routes.ts";
+import { mountReferral, referralsFromEnv } from "./referral/routes.ts";
 import { socialStoreFromEnv, MemoryStore } from "./social/SocialStore.ts";
 // friends' presence (online / in battle) and live friend-request updates
 import { SocialRoom, PresenceHub, setRoomSocial } from "./social/SocialRoom.ts";
@@ -356,6 +357,8 @@ export const server = config({
     const backupReady = backupFromEnv();
     const accounts = mountAccount(app, accountsFromEnv(backupReady));
     backup = mountBackup(app, backupReady, accounts);
+    // invite and earn (src/referral): signed-in players only
+    mountReferral(app, referralsFromEnv(accounts, backupReady));
     app.use(auth.prefix, auth.routes({}));
   },
 
