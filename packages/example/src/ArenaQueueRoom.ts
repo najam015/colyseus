@@ -7,6 +7,13 @@
  * Twice a second the room pairs whoever it can, longest-waiting first, by
  * `pickOpponent` below — THE matchmaking rule, decided here on the server so
  * it can change with a deploy and no app release:
+ *   0. a SIMILAR ARMY (asked for, 2026-12-18): army power (`armyPowerOf`,
+ *      worked out here from the squad) within ARMY_WINDOW_PCT of each other,
+ *      AND forts within POWER_WINDOW. A player waits up to ARMY_WAIT_S for
+ *      one before the tiers below may pair them. ONLY between apps that send
+ *      `stats.armyMatch: 1` (asked for: old apps must not change): an older
+ *      app has no army power here, so it never waits and is matched exactly
+ *      as before, and a newer app falls back to the old tiers with it;
  *   1. the SAME STAGE, else the nearest stage within STAGE_WINDOW up or down;
  *   2. else the same MINER LEVEL, else the nearest within MINER_WINDOW;
  *   3. else fort power alone (`pickByFortPower`): the exact power, else the
@@ -67,6 +74,12 @@ export const POWER_WINDOW = envInt("POWER_WINDOW", 2000);
 export const STAGE_WINDOW = envInt("STAGE_WINDOW", 5);
 /** Miner levels up or down, for the second tier. */
 export const MINER_WINDOW = envInt("MINER_WINDOW", 5);
+/** How far apart two armies' power may be, in percent of the stronger one,
+ *  for tier 0. */
+export const ARMY_WINDOW_PCT = envInt("ARMY_WINDOW_PCT", 15);
+/** Seconds a player holds out for a similar army before tiers 1–3 may pair
+ *  them (the phone gives up on the queue at 30 s: core/ArenaNet.js SEARCH_MS). */
+export const ARMY_WAIT_S = envInt("ARMY_WAIT_S", 5);
 /** core/ArenaNet.js ARENA_PROTO: phones speaking another protocol never meet. */
 export const ARENA_PROTO = 2;
 const TICK_MS = 500;
@@ -84,9 +97,18 @@ export interface ArenaEntry {
   name: string; level: number; fortPower: number; mineralLevel: number | null;
   stage: number; squad: string; proto: number;
   stats: ArenaStats;
+  /** the squad's army power (`armyPowerOf`), worked out HERE from `squad`,
+   *  never taken from the phone; 0 for an app that does not send
+   *  `stats.armyMatch: 1` (it keeps the old rules) or a squad that says
+   *  nothing usable */
+  armyPower: number;
   /** the player's friends id (src/social), which the other phone's "Add
    *  Friend" asks by; absent from an older app */
   friendId?: string;
+  /** the country the player shows on their profile (an ISO 3166-1 alpha-2
+   *  code, game data/Countries.js); absent until they pick one, and from an
+   *  older app */
+  country?: string;
 }
 
 interface Waiting {
@@ -139,7 +161,49 @@ export function pickByFortPower<T extends { fortPower: number; ts?: number }>(po
   return null;
 }
 
-type Candidate = { stage?: number; minerLevel?: number | null; fortPower: number; ts?: number };
+type Candidate = { stage?: number; minerLevel?: number | null; fortPower: number; armyPower?: number; ts?: number };
+
+/**
+ * A squad's army power: for each card the square root of its health times
+ * its damage per second, added up (the game's data/ArenaRules.js#armyPowerOf:
+ * keep them in step). Health and damage are multiplied because a fight needs
+ * both (a glass cannon and a wall with the same total are not equal), and the
+ * root keeps the number on a card's own scale, so a bigger squad counts for
+ * more. `squad` is the queue entry's JSON (ArenaMatch.js squadToWire: each
+ * card's stats under `p`); anything unreadable counts as nothing.
+ */
+export function armyPowerOf(squad: unknown): number {
+  let cards: unknown;
+  try { cards = typeof squad === "string" ? JSON.parse(squad) : squad; } catch { return 0; }
+  if (!Array.isArray(cards)) return 0;
+  let sum = 0;
+  for (const c of cards.slice(0, 12)) {
+    const h = Number((c as any)?.p?.health), d = Number((c as any)?.p?.dps);
+    if (Number.isFinite(h) && Number.isFinite(d) && h > 0 && d > 0) sum += Math.sqrt(Math.min(h, 1e9) * Math.min(d, 1e9));
+  }
+  return Math.round(sum);
+}
+
+/** Two armies' gap as a share of the stronger (0 = equal, 0.15 = 15%). */
+export const armyGap = (a: number, b: number) => Math.abs(a - b) / Math.max(a, b, 1);
+
+/** Tier 0: the nearest army within ARMY_WINDOW_PCT whose fort is within
+ *  POWER_WINDOW; ties to the nearest fort power, then the longest wait. */
+function byArmy<T extends Candidate>(me: Candidate, candidates: T[]): T | null {
+  const mine = me.armyPower ?? 0;
+  if (!(mine > 0)) return null;
+  const pool = candidates.filter((c) => (c.armyPower ?? 0) > 0
+    && armyGap(mine, c.armyPower as number) <= ARMY_WINDOW_PCT / 100
+    && Math.abs(c.fortPower - me.fortPower) <= POWER_WINDOW);
+  if (!pool.length) return null;
+  return pool.reduce((best, c) => {
+    const g = armyGap(mine, c.armyPower as number) - armyGap(mine, best.armyPower as number);
+    if (g) return g < 0 ? c : best;
+    const d = Math.abs(c.fortPower - me.fortPower) - Math.abs(best.fortPower - me.fortPower);
+    if (d) return d < 0 ? c : best;
+    return (c.ts ?? 0) < (best.ts ?? 0) ? c : best;
+  });
+}
 
 /** The candidate nearest by `gap` (within `window`), ties to the nearest fort
  *  power, then the longest wait; null when none is within the window. */
@@ -155,10 +219,14 @@ function nearest<T extends Candidate>(me: Candidate, candidates: T[], gap: (c: T
   });
 }
 
-/** THE matchmaking rule (see the header): stage, then miner level, then fort
- *  power. A side whose miner level is unknown (an app from before miner
- *  levels were sent) skips the miner tier rather than matching on a guess. */
-export function pickOpponent<T extends Candidate>(me: Candidate, candidates: T[]): T | null {
+/** THE matchmaking rule (see the header): a similar army, then stage, then
+ *  miner level, then fort power. A side whose miner level is unknown (an app
+ *  from before miner levels were sent) skips the miner tier rather than
+ *  matching on a guess. With `fallback: false` (a player still inside
+ *  ARMY_WAIT_S) only the army tier may pair. */
+export function pickOpponent<T extends Candidate>(me: Candidate, candidates: T[], { fallback = true } = {}): T | null {
+  const army = byArmy(me, candidates);
+  if (army || !fallback) return army;
   const stage = Number(me.stage) || 1;
   const byStage = nearest(me, candidates, (c) => Math.abs((Number(c.stage) || 1) - stage), STAGE_WINDOW);
   if (byStage) return byStage;
@@ -177,6 +245,7 @@ export const matchKeys = (e: ArenaEntry) => ({
   stage: e.stage,
   fortPower: e.fortPower,
   minerLevel: e.mineralLevel ?? (Number.isFinite(e.stats.minerLevel) ? e.stats.minerLevel : null),
+  armyPower: e.armyPower ?? 0,
 });
 
 const fmt = (n: number) => Math.round(n).toLocaleString("en-US");
@@ -185,30 +254,38 @@ const signed = (n: number) => (n > 0 ? `+${fmt(n)}` : n < 0 ? `−${fmt(-n)}` : 
 /** One side of a match on the monitor's room list: "Hamza · Lv 9 · S 42 · M 60 · FP 3,000". */
 export function playerLine(e: ArenaEntry): string {
   const miner = matchKeys(e).minerLevel;
-  return [e.name || "(no name)", `Lv ${e.level}`, `S ${e.stage}`, ...(miner != null ? [`M ${miner}`] : []), `FP ${fmt(e.fortPower)}`].join(" · ");
+  return [e.name || "(no name)", `Lv ${e.level}`, `S ${e.stage}`, ...(miner != null ? [`M ${miner}`] : []), `FP ${fmt(e.fortPower)}`,
+    ...(e.armyPower > 0 ? [`AP ${fmt(e.armyPower)}`] : [])].join(" · ");
 }
 
 /**
  * Why `pickOpponent` paired these two, in words, for the monitor. It walks
  * the same tiers in the same order, so it names the tier that made the match
  * (a lower tier is only reached when nobody was inside the tiers above it):
+ *   "Rule 0 · army: 1,240 vs 1,310 (5% apart, within 15%)"
  *   "Rule 1 · stage: same stage (31)"
  *   "Rule 2 · miner level: 60 vs 63 (±5); no stage within ±5"
  *   "Rule 3 · fort power: 4,500 vs 6,000 (+1,500, up to +2,000 above); no stage or miner level near"
  */
 export function matchRule(a: ArenaEntry, b: ArenaEntry): string {
   const ka = matchKeys(a), kb = matchKeys(b);
+  if (ka.armyPower > 0 && kb.armyPower > 0 && armyGap(ka.armyPower, kb.armyPower) <= ARMY_WINDOW_PCT / 100
+    && Math.abs(ka.fortPower - kb.fortPower) <= POWER_WINDOW) {
+    const pct = Math.round(armyGap(ka.armyPower, kb.armyPower) * 100);
+    return `Rule 0 · army: ${fmt(ka.armyPower)} vs ${fmt(kb.armyPower)} (${pct ? `${pct}% apart` : "equal"}, within ${ARMY_WINDOW_PCT}%)`;
+  }
+  const army = ka.armyPower > 0 && kb.armyPower > 0 ? `; armies ${fmt(ka.armyPower)} vs ${fmt(kb.armyPower)}` : "";
   const ds = Math.abs(ka.stage - kb.stage);
   if (ds <= STAGE_WINDOW) {
-    return ds === 0 ? `Rule 1 · stage: same stage (${ka.stage})`
-      : `Rule 1 · stage: ${ka.stage} vs ${kb.stage} (${ds} apart, within ±${STAGE_WINDOW})`;
+    return (ds === 0 ? `Rule 1 · stage: same stage (${ka.stage})`
+      : `Rule 1 · stage: ${ka.stage} vs ${kb.stage} (${ds} apart, within ±${STAGE_WINDOW})`) + army;
   }
   const noStage = `no stage within ±${STAGE_WINDOW}`;
   if (ka.minerLevel != null && kb.minerLevel != null) {
     const dm = Math.abs(ka.minerLevel - kb.minerLevel);
     if (dm <= MINER_WINDOW) {
       return (dm === 0 ? `Rule 2 · miner level: same miner level (${ka.minerLevel})`
-        : `Rule 2 · miner level: ${ka.minerLevel} vs ${kb.minerLevel} (${dm} apart, within ±${MINER_WINDOW})`) + `; ${noStage}`;
+        : `Rule 2 · miner level: ${ka.minerLevel} vs ${kb.minerLevel} (${dm} apart, within ±${MINER_WINDOW})`) + `; ${noStage}${army}`;
     }
   }
   const why = ka.minerLevel == null || kb.minerLevel == null
@@ -216,7 +293,7 @@ export function matchRule(a: ArenaEntry, b: ArenaEntry): string {
   const d = kb.fortPower - ka.fortPower;
   const fp = d === 0 ? `same fort power (${fmt(ka.fortPower)})`
     : `${fmt(ka.fortPower)} vs ${fmt(kb.fortPower)} (${signed(d)}, within ${d > 0 ? "+" : "−"}${fmt(POWER_WINDOW)})`;
-  return `Rule 3 · fort power: ${fp}; ${why}`;
+  return `Rule 3 · fort power: ${fp}; ${why}${army}`;
 }
 
 /** A friend-room match on the monitor: its code and its prize. */
@@ -234,7 +311,7 @@ export const label = (e: ArenaEntry) => {
   const arena = Number.isFinite(st.arenaPlayed)
     ? ` · W ${st.arenaWon ?? 0} L ${st.arenaLost ?? 0} D ${st.arenaDraw ?? 0} Left ${st.arenaLeft ?? 0} of ${st.arenaPlayed}`
     : " · arena: old app";
-  return `${e.name || "(no name)"} (S ${e.stage}${miner != null ? ` · M ${miner}` : ""} · FP ${e.fortPower}${arena})`;
+  return `${e.name || "(no name)"} (S ${e.stage}${miner != null ? ` · M ${miner}` : ""} · FP ${e.fortPower}${e.armyPower > 0 ? ` · AP ${e.armyPower}` : ""}${arena})`;
 };
 
 const int = (v: unknown, lo: number, hi: number, dflt: number) =>
@@ -263,12 +340,15 @@ export function cleanEntry(o: any): ArenaEntry {
     squad: typeof o?.squad === "string" ? o.squad.slice(0, 20000) : "[]",
     proto: int(o?.proto, 0, 999, 0),
     ...(typeof o?.friendId === "string" && /^[A-Za-z0-9_-]{16,40}$/.test(o.friendId) ? { friendId: o.friendId } : {}),
+    ...(typeof o?.country === "string" && /^[A-Z]{2}$/.test(o.country) ? { country: o.country } : {}),
   };
   // an older app sends no stats: rebuild what it did send, so a rule can
   // always read stats.fortPower / .level / .stage / .minerLevel
   const base: ArenaStats = { fortPower: e.fortPower, level: e.level, stage: e.stage };
   if (e.mineralLevel != null) base.minerLevel = e.mineralLevel;
-  return { ...e, stats: { ...cleanStats(o?.stats), ...base } };
+  const stats = { ...cleanStats(o?.stats), ...base };
+  // army matching is opt-in: an app from before it keeps the old rules
+  return { ...e, armyPower: stats.armyMatch === 1 ? armyPowerOf(e.squad) : 0, stats };
 }
 
 export class ArenaQueueRoom extends Room {
@@ -398,7 +478,10 @@ export class ArenaQueueRoom extends Room {
       // only someone who has waited LESS claims w: w is side a, as in the Firebase queue
       const others = free().filter((o) => o !== w && !o.paired)
         .map((o) => ({ o, ...matchKeys(o.entry), ts: o.ts }));
-      const pick = pickOpponent(matchKeys(w.entry), others);
+      // inside ARMY_WAIT_S, a newer app's w holds out for a similar army
+      // (tier 0 only); an older app's (no army power) never waits
+      const holds = w.entry.armyPower > 0 && Date.now() - w.ts < ARMY_WAIT_S * 1000;
+      const pick = pickOpponent(matchKeys(w.entry), others, { fallback: !holds });
       if (!pick) continue;
       await this.startMatch(w, pick.o);
     }
@@ -415,6 +498,8 @@ export class ArenaQueueRoom extends Room {
       stats: w.entry.stats,
       // the friends id "Add Friend" asks by (only when the phone sent one)
       ...(w.entry.friendId ? { friendId: w.entry.friendId } : {}),
+      // the country on their profile (only when the phone sent one)
+      ...(w.entry.country ? { country: w.entry.country } : {}),
     });
     const node = {
       a: side(a), b: side(b),

@@ -112,7 +112,12 @@ export class ArenaMatchRoom extends Room {
 
   onDrop(client: Client) {
     const side = this.sideOf.get(client.sessionId);
-    if (side) { this.dropped.add(side); this.setStatus(side, "reconnecting"); }
+    if (side) {
+      this.dropped.add(side);
+      this.setStatus(side, "reconnecting");
+      // the other phone can say whose connection it is (an older app ignores it)
+      this.toSide(otherOf(side), "peer", { dropped: true, seconds: RECONNECT_SECONDS });
+    }
     this.allowReconnection(client, RECONNECT_SECONDS).catch(() => {});
   }
 
@@ -122,6 +127,7 @@ export class ArenaMatchRoom extends Room {
     this.clients_.set(side, client);
     this.dropped.delete(side);
     this.setStatus(side, this.ready.has(side) ? "playing" : "joined");
+    this.toSide(otherOf(side), "peer", { dropped: false });
     // what was said while it was away (the phone also asks the other for
     // anything lost in flight, and drops what it already had)
     if (this.ready.has(side)) for (const [type, msg] of this.buffered[side].splice(0)) client.send(type, msg);

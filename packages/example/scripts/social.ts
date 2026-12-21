@@ -5,7 +5,7 @@
  *   SERVER=http://localhost:2567 npm run test:social
  */
 import assert from "node:assert/strict";
-import { Social, SocialError, MAX_OUTBOX, normalizeCode, CODE_LENGTH, CODE_ALPHABET } from "../src/social/Social.ts";
+import { Social, SocialError, MAX_FRIENDS, MAX_OUTBOX, normalizeCode, CODE_LENGTH, CODE_ALPHABET } from "../src/social/Social.ts";
 import { MemoryStore } from "../src/social/SocialStore.ts";
 import { makeLimiter } from "../src/social/routes.ts";
 
@@ -106,6 +106,22 @@ assert.equal((await social.request(dee2, SECRET("dee"), null, dee2)).outcome, "s
 await social.hello(eli, SECRET("eli"), { name: "Eli" });
 assert.equal((await social.request(dee2, SECRET("dee"), null, eli)).outcome, "sent");
 assert.equal((await social.request(eli, SECRET("eli"), null, dee2)).outcome, "accepted", "asking back accepts");
+
+// at most MAX_FRIENDS (30) friends: a request or an accept past it is refused
+{
+  assert.equal(MAX_FRIENDS, 30);
+  const hub = ID("hub"), hubCode = (await social.hello(hub, SECRET("hub"), { name: "Hub" })).code;
+  for (let i = 0; i < MAX_FRIENDS; i++) {
+    const f = ID(`f${i}`);
+    await social.hello(f, SECRET(`f${i}`));
+    assert.equal((await social.request(f, SECRET(`f${i}`), hubCode)).outcome, "sent");
+    assert.equal((await social.respond(hub, SECRET("hub"), f, true)).outcome, "accepted");
+  }
+  const extra = ID("extra"), x = await social.hello(extra, SECRET("extra"));
+  assert.equal((await social.request(extra, SECRET("extra"), hubCode)).outcome, "their_list_full");
+  assert.equal((await social.request(hub, SECRET("hub"), x.code)).outcome, "my_list_full");
+  assert.equal((await social.hello(hub, SECRET("hub"))).friends.length, MAX_FRIENDS);
+}
 
 console.log("social: logic ok");
 
