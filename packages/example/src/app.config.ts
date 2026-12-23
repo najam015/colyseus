@@ -25,13 +25,15 @@ import { MyRoom } from "./MyRoom.ts";
 // per match (created by the queue — never joined by matchmaking).
 import { ArenaQueueRoom } from "./ArenaQueueRoom.ts";
 import { ArenaMatchRoom } from "./ArenaMatchRoom.ts";
-import { mountSocial } from "./social/routes.ts";
+import { mountSocial, mountPush } from "./social/routes.ts";
+import { FriendPush, FcmSender, MemorySender } from "./social/Push.ts";
+import { adminMessaging } from "./firebaseAdmin.ts";
 import { mountBackup, backupFromEnv } from "./backup/routes.ts";
 import { mountAccount, accountsFromEnv } from "./account/routes.ts";
 import { mountReferral, referralsFromEnv } from "./referral/routes.ts";
 import { socialStoreFromEnv, MemoryStore } from "./social/SocialStore.ts";
 // friends' presence (online / in battle) and live friend-request updates
-import { SocialRoom, PresenceHub, setRoomSocial } from "./social/SocialRoom.ts";
+import { SocialRoom, PresenceHub, setRoomSocial, setRoomPush } from "./social/SocialRoom.ts";
 
 /* Fort Conquerors' friends (src/social, POST /social/*): kept in the game's
  * Firebase database when FIREBASE_SERVICE_ACCOUNT + FIREBASE_DATABASE_URL
@@ -350,6 +352,20 @@ export const server = config({
     setRoomSocial(social);
     // a friends change made over HTTP reaches both players' open apps
     social.then((s) => { s.notify = (ids, by) => new PresenceHub(matchMaker.presence).changed(ids, by); });
+    // friends' push notifications (src/social/Push.ts): FCM with the admin
+    // key when Firebase is reached, else kept in memory and never sent
+    const push = Promise.all([socialStore, adminMessaging()]).then(([store, messaging]) => {
+      console.log(`[push] ${messaging ? "on (Firebase Cloud Messaging)" : "OFF (no Firebase): nothing is sent"}`);
+      return new FriendPush({
+        store, sender: messaging ? new FcmSender(messaging) : new MemorySender(),
+        online: async (ids) => {
+          const st = await new PresenceHub(matchMaker.presence).statuses(ids);
+          return new Set(ids.filter((id) => st[id]?.s !== "offline"));
+        },
+      });
+    });
+    setRoomPush(push);
+    mountPush(app, social, push);
     // the save backup (src/backup): phones send it here, this server writes
     // it to Firebase a little later — and all of it before shutting down
     // accounts (src/account): optional Google / Apple sign-in; a signed-in

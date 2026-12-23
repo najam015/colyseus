@@ -235,6 +235,9 @@ export class Social {
       patch[`friends/${id}`] = null;
       patch[`inbox/${id}`] = null;
       patch[`outbox/${id}`] = null;
+      // its push registration and log (Push.ts)
+      patch[`push/${id}`] = null;
+      patch[`pushLog/${id}`] = null;
       for (const f of Object.keys(friends)) { patch[`friends/${f}/${id}`] = null; touched.add(f); }
       for (const from of Object.keys(inbox)) { patch[`outbox/${from}/${id}`] = null; touched.add(from); }
       for (const to of Object.keys(outbox)) { patch[`inbox/${to}/${id}`] = null; touched.add(to); }

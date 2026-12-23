@@ -14,6 +14,7 @@
  * rejects, so it can never take the server — and matchmaking — down.
  */
 let cached: Promise<any | null> | null = null;
+let appCached: any = null;
 
 export function adminDatabase(env: NodeJS.ProcessEnv = process.env): Promise<any | null> {
   cached ??= (async () => {
@@ -27,6 +28,7 @@ export function adminDatabase(env: NodeJS.ProcessEnv = process.env): Promise<any
       const { initializeApp, cert } = await import("firebase-admin/app");
       const { getDatabase } = await import("firebase-admin/database");
       const app = initializeApp({ credential: cert(JSON.parse(json)), databaseURL: url }, "fort_conquer");
+      appCached = app;
       console.log("[firebase] connected: friends and backups are kept in Firebase");
       return getDatabase(app);
     } catch (err) {
@@ -35,4 +37,18 @@ export function adminDatabase(env: NodeJS.ProcessEnv = process.env): Promise<any
     }
   })();
   return cached;
+}
+
+/** Firebase Cloud Messaging on the same app and key (src/social/Push.ts):
+ *  null where the database is not reached either (memory mode, tests). The
+ *  key's project must be the app's (google-services.json), as it is. */
+export async function adminMessaging(env: NodeJS.ProcessEnv = process.env): Promise<any | null> {
+  if (!(await adminDatabase(env)) || !appCached) return null;
+  try {
+    const { getMessaging } = await import("firebase-admin/messaging");
+    return getMessaging(appCached);
+  } catch (err) {
+    console.error("[firebase] messaging unavailable: no pushes:", err);
+    return null;
+  }
 }

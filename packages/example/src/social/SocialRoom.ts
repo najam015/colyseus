@@ -41,6 +41,7 @@
  */
 import { Room, type Client, type Presence, ServerError, CloseCode } from "@colyseus/core";
 import { cleanName, type Social } from "./Social.ts";
+import type { FriendPush } from "./Push.ts";
 
 export const SOCIAL_PROTO = 1;
 export const STATUSES = ["online", "playing"] as const;
@@ -126,6 +127,9 @@ interface Member {
 let social: Promise<Social> | null = null;
 /** app.config.ts hands the rooms the Social the HTTP routes use. */
 export function setRoomSocial(s: Promise<Social>) { social = s; }
+let push: Promise<FriendPush> | null = null;
+/** …and the friends' push notifications (Push.ts). */
+export function setRoomPush(p: Promise<FriendPush>) { push = p; }
 
 export class SocialRoom extends Room {
   maxClients = 500;
@@ -196,7 +200,14 @@ export class SocialRoom extends Room {
     this.watch(client.sessionId, eventTopic(id), (ev) => this.onChanged(client.sessionId, ev));
     client.send("state", state);
     client.send("hb", 1);           // arms the app's liveness check at once
+    // offline until now (not a reconnect, not a second connection): their
+    // friends who are not in the game are told (Push.ts, never awaited)
+    const wasHere = (await this.hub.statuses([id]).catch(() => ({} as Record<string, { s: Status }>)))[id]?.s !== "offline";
     await this.hub.set(id, client.sessionId, "online");
+    if (!wasHere && push) {
+      const friendIds = (state.friends ?? []).map((c: any) => c.id).filter((f: unknown): f is string => typeof f === "string");
+      push.then((p) => p.cameOnline(id, m.card.name, friendIds)).catch((err) => console.warn("[push]", err?.message ?? err));
+    }
     await this.follow(client.sessionId, state.friends.map((c: any) => c.id));
     this.publishCount();
   }
