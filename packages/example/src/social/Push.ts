@@ -15,9 +15,16 @@
  *   - nothing between QUIET_FROM and QUIET_TO on the receiver's own clock;
  *   - a token Firebase says is gone is forgotten.
  *
+ * "{name} challenged you" (2026-12-23): a challenge to a friend who is not
+ * in the game sends them this instead (SocialRoom "challenge_push"); no room
+ * waits for them, the tap opens Play with Friends, where they can challenge
+ * back. At most once per friend an hour (CHALLENGE_GAP_MS) and
+ * CHALLENGES_PER_DAY a day in all, the same quiet hours and the same switch.
+ *
  * Firebase layout (under social/, with the friends data):
- *   push/{id}           { token, locale, tz, on, at }
- *   pushLog/{id}/{from} when {from}'s coming online was last sent to {id}
+ *   push/{id}                { token, locale, tz, on, at }
+ *   pushLog/{id}/{from}      when {from}'s coming online was last sent to {id}
+ *   pushChallenge/{id}/{from} when {from}'s challenge was last sent to {id}
  */
 import type { SocialStore } from "./SocialStore.ts";
 
@@ -25,6 +32,8 @@ export const PAIR_GAP_MS = 24 * 3_600_000;
 export const RECEIVER_PER_DAY = 3;
 export const QUIET_FROM = 22;
 export const QUIET_TO = 8;
+export const CHALLENGE_GAP_MS = 3_600_000;
+export const CHALLENGES_PER_DAY = 5;
 const DAY_MS = 24 * 3_600_000;
 const TOKEN_RE = /^[A-Za-z0-9_:\-.]{20,4096}$/;
 
@@ -44,11 +53,31 @@ export const TEXTS: Record<string, { title: string; body: string }> = {
   vi: { title: "{name} đang trực tuyến", body: "Bạn của bạn đang chơi Fort Conquerors. Thách đấu ngay!" },
   zh: { title: "{name} 上线了", body: "你的好友正在玩 Fort Conquerors,快去挑战吧!" },
 };
-export function textFor(locale: unknown, name: string) {
+/** "{name} challenged you" ({name}: the friend). */
+export const CHALLENGE_TEXTS: Record<string, { title: string; body: string }> = {
+  en: { title: "{name} challenged you!", body: "Open Fort Conquerors and challenge them back." },
+  ar: { title: "{name} تحدّاك!", body: "افتح Fort Conquerors وتحدَّه بدورك." },
+  de: { title: "{name} hat dich herausgefordert!", body: "Öffne Fort Conquerors und fordere ihn zurück heraus." },
+  es: { title: "¡{name} te ha desafiado!", body: "Abre Fort Conquerors y desafíalo tú también." },
+  fa: { title: "{name} تو را به چالش کشید!", body: "Fort Conquerors را باز کن و او را به چالش بکش." },
+  fr: { title: "{name} t'a défié !", body: "Ouvre Fort Conquerors et défie-le à ton tour." },
+  hi: { title: "{name} ने आपको चुनौती दी!", body: "Fort Conquerors खोलें और उसे वापस चुनौती दें।" },
+  ja: { title: "{name}さんから挑戦状!", body: "Fort Conquerors を開いて挑戦を返そう。" },
+  ko: { title: "{name}님이 대결을 신청했어요!", body: "Fort Conquerors를 열고 대결을 신청해 보세요." },
+  uk: { title: "{name} кинув тобі виклик!", body: "Відкрий Fort Conquerors і кинь виклик у відповідь." },
+  ur: { title: "{name} نے آپ کو چیلنج کیا!", body: "Fort Conquerors کھولیں اور اسے جوابی چیلنج کریں۔" },
+  vi: { title: "{name} đã thách đấu bạn!", body: "Mở Fort Conquerors và thách đấu lại." },
+  zh: { title: "{name} 向你发起挑战!", body: "打开 Fort Conquerors,向对方发起挑战吧。" },
+};
+export function textFor(locale: unknown, name: string, texts = TEXTS) {
   const lang = typeof locale === "string" ? locale.toLowerCase().split(/[-_]/)[0]! : "en";
-  const t = TEXTS[lang] ?? TEXTS.en!;
+  const t = texts[lang] ?? texts.en!;
   return { title: t.title.replace("{name}", name), body: t.body };
 }
+
+/** What became of a "challenged you": sent, or why not (the challenger is
+ *  told only sent or not: "off" covers no phone, switched off and refused). */
+export type ChallengePush = "sent" | "off" | "quiet" | "limit";
 
 export interface PushRecord { token: string | null; locale: string; tz: number; on: boolean; at: number }
 
@@ -156,5 +185,24 @@ export class FriendPush {
       }
     }
     return n;
+  }
+
+  /** `from` (shown as `name`) challenged `to`, who is not in the game. */
+  async challenged(from: string, name: string, to: string): Promise<ChallengePush> {
+    const now = this.now();
+    const rec = await this.#record(to);
+    if (!rec?.on || !rec.token) return "off";
+    if (quiet(localHour(now, rec.tz ?? 0))) return "quiet";
+    const log = await this.store.map(`pushChallenge/${to}`);
+    if ((log[from] ?? 0) > now - CHALLENGE_GAP_MS) return "limit";
+    if (Object.values(log).filter((at) => at > now - DAY_MS).length >= CHALLENGES_PER_DAY) return "limit";
+    const { title, body } = textFor(rec.locale, name, CHALLENGE_TEXTS);
+    const out = await this.sender.send({ token: rec.token, title, body, data: { kind: "friend_challenge", friend: from }, tag: `challenge-${from}` });
+    if (out === "gone") { await this.store.update({ [`push/${to}/token`]: null, [`push/${to}/on`]: false }); return "off"; }
+    const patch: Record<string, unknown> = { [`pushChallenge/${to}/${from}`]: now };
+    for (const [k, at] of Object.entries(log)) if (k !== from && at <= now - DAY_MS) patch[`pushChallenge/${to}/${k}`] = null;
+    await this.store.update(patch);
+    this.sent++;
+    return "sent";
   }
 }

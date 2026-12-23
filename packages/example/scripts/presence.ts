@@ -96,7 +96,7 @@ if (server) {
   assert.ok(await refused(new Client(server).joinOrCreate("fc_social", { id: ann, secret: SECRET("a"), proto: 999 })), "another protocol is refused");
 
   async function open(id: string, secret: string) {
-    const got: Record<string, any[]> = { state: [], presence: [], st: [], changed: [], invite: [], invite_reply: [], hb: [] };
+    const got: Record<string, any[]> = { state: [], presence: [], st: [], changed: [], invite: [], invite_reply: [], challenge_push_reply: [], hb: [] };
     const room = await new Client(server!).joinOrCreate("fc_social", { id, secret, proto: SOCIAL_PROTO, profile: { name: id.slice(0, 4) } });
     for (const k of Object.keys(got)) room.onMessage(k, (m: any) => got[k].push(m));
     await until(() => got.presence.length > 0, "the first statuses");
@@ -156,9 +156,20 @@ if (server) {
   A.room.send("invite", { to: cat, code: "111111" });
   await until(() => A.got.invite_reply.length === 2, "the server answers for an offline friend");
   assert.deepEqual(A.got.invite_reply[1], { from: cat, code: "111111", answer: "offline" });
+  // a challenge to an offline friend as a push: Cat's phone never registered
+  await wait(INVITE_GAP_MS + 200);
+  A.room.send("challenge_push", { to: ID(`z${tag}`) });                 // not a friend: nothing
+  A.room.send("challenge_push", { to: cat });
+  await until(() => A.got.challenge_push_reply.length === 1, "the push challenge is answered");
+  assert.deepEqual(A.got.challenge_push_reply[0], { to: cat, result: "not_sent" });
   leave(B.room);
   const C = await open(cat, SECRET("c"));
   assert.equal(C.got.presence.at(-1)?.[ann]?.s, "online");
+  // Cat is in the game now: the app challenges with a room instead
+  await wait(INVITE_GAP_MS + 200);
+  A.room.send("challenge_push", { to: cat });
+  await until(() => A.got.challenge_push_reply.length === 2, "online, said so");
+  assert.deepEqual(A.got.challenge_push_reply[1], { to: cat, result: "online" });
   leave(A.room);
   await until(() => C.got.st.at(-1)?.s === "offline", "Ann closing the app reads offline");
   leave(C.room);

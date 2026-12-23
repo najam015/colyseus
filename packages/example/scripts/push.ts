@@ -3,7 +3,7 @@
  * without Firebase:  npm run test:push
  */
 import assert from "node:assert/strict";
-import { FriendPush, MemorySender, PAIR_GAP_MS, RECEIVER_PER_DAY, textFor, localHour, quiet } from "../src/social/Push.ts";
+import { FriendPush, MemorySender, PAIR_GAP_MS, RECEIVER_PER_DAY, CHALLENGE_GAP_MS, CHALLENGES_PER_DAY, CHALLENGE_TEXTS, TEXTS, textFor, localHour, quiet } from "../src/social/Push.ts";
 import { Social } from "../src/social/Social.ts";
 import { MemoryStore } from "../src/social/SocialStore.ts";
 
@@ -63,10 +63,42 @@ assert.equal((await store.map(`push/${id("g")}`)).on, false);
 assert.equal(textFor("pt-BR", "N").title, "N is online", "an unknown language falls back to English");
 assert.equal(textFor("zh_CN", "N").title, "N 上线了");
 
+// "{name} challenged you": to an offline friend, in their language
+await push.register(id("m"), { token: TOKEN("m"), locale: "ur", tz: 0 });
+assert.equal(await push.challenged(id("a"), "Ann", id("m")), "sent");
+assert.equal(sender.sent.at(-1)!.title, "Ann نے آپ کو چیلنج کیا!");
+assert.deepEqual(sender.sent.at(-1)!.data, { kind: "friend_challenge", friend: id("a") });
+assert.equal(sender.sent.at(-1)!.tag, `challenge-${id("a")}`);
+// once per friend an hour
+assert.equal(await push.challenged(id("a"), "Ann", id("m")), "limit");
+clock += CHALLENGE_GAP_MS + 1;
+assert.equal(await push.challenged(id("a"), "Ann", id("m")), "sent");
+// CHALLENGES_PER_DAY a day in all, whoever sends them
+for (const f of ["n", "o", "p", "r", "s", "t"]) await push.challenged(id(f), f, id("m"));
+assert.equal(Object.keys(await store.map(`pushChallenge/${id("m")}`)).length, CHALLENGES_PER_DAY);
+assert.equal(await push.challenged(id("u"), "U", id("m")), "limit");
+// separate from "is online": that one still comes
+assert.equal(await push.cameOnline(id("u"), "U", [id("m")]), 1);
+// switched off, never registered, quiet hours, a dead token
+assert.equal(await push.challenged(id("a"), "Ann", id("b")), "off");
+assert.equal(await push.challenged(id("a"), "Ann", id("nobody")), "off");
+await push.register(id("w"), { token: TOKEN("w"), locale: "en", tz: 0 });
+const noon = clock;
+clock = Date.UTC(2026, 11, 26, 23, 0, 0);
+assert.equal(await push.challenged(id("a"), "Ann", id("w")), "quiet");
+clock = noon;
+sender.dead.add(TOKEN("w"));
+assert.equal(await push.challenged(id("a"), "Ann", id("w")), "off");
+assert.equal((await store.map(`push/${id("w")}`)).on, false);
+// every language has a challenge text, with the name
+for (const lang of Object.keys(TEXTS)) assert.ok(CHALLENGE_TEXTS[lang]!.title.includes("{name}") && CHALLENGE_TEXTS[lang]!.body, lang);
+
 // a deleted account's identity takes its push registration with it (Social#forget)
 const social = new Social(store, () => clock);
 await social.hello(id("k"), "s".repeat(32), { name: "K" });
 await push.register(id("k"), { token: TOKEN("k"), locale: "en" });
+await push.challenged(id("a"), "Ann", id("k"));
 await social.forget([id("k")]);
 assert.deepEqual(await store.map(`push/${id("k")}`), {}, "gone with the account");
+assert.deepEqual(await store.map(`pushChallenge/${id("k")}`), {}, "and its challenge log");
 console.log("push: all checks passed");

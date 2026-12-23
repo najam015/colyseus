@@ -26,6 +26,10 @@
  *                  "invite"    { to, code, prize? } challenge friend `to` to
  *                              friend room `code` (6 digits, already open)
  *                  "invite_reply" { to, code, answer } answer `to`'s challenge
+ *                  "challenge_push" { to } challenge friend `to`, who is
+ *                              offline: a "{name} challenged you" push (Push.ts),
+ *                              no room; answered "challenge_push_reply"
+ *                              { to, result: sent | not_sent | online }
  *
  * Statuses live in Colyseus presence (in memory now; Redis presence makes
  * them span processes later), NEVER in Firebase: the free plan allows only
@@ -158,6 +162,28 @@ export class SocialRoom extends Room {
       const st = (await this.hub.statuses([to]))[to];
       if (st.s === "offline") { client.send("invite_reply", { from: to, code, answer: "offline" }); return; }
       this.presence.publish(eventTopic(to), { kind: "invite", from: m.id, ...m.card, code, prize: cleanPrize(msg?.prize) });
+    },
+    /** A challenge to an offline friend: a push, no room (Push.ts#challenged). */
+    challenge_push: async (client: Client, msg: any) => {
+      const m = this.members.get(client.sessionId);
+      const to = msg?.to;
+      if (!m || typeof to !== "string" || !m.friends.has(to)) return;
+      const reply = (result: string) => client.send("challenge_push_reply", { to, result });
+      // the same allowance as challenges
+      const refill = Math.floor((Date.now() - m.tokensAt) / INVITE_GAP_MS);
+      if (refill > 0) { m.tokens = Math.min(INVITE_BURST, m.tokens + refill); m.tokensAt += refill * INVITE_GAP_MS; }
+      if (m.tokens <= 0) return reply("not_sent");
+      m.tokens--;
+      const st = (await this.hub.statuses([to]))[to];
+      if (st?.s && st.s !== "offline") return reply("online");
+      if (!push) return reply("not_sent");
+      try {
+        const out = await (await push).challenged(m.id, m.card.name, to);
+        reply(out === "sent" ? "sent" : "not_sent");
+      } catch (err: any) {
+        console.warn("[push] challenge:", err?.message ?? err);
+        reply("not_sent");
+      }
     },
     /** The answer to a friend's challenge, passed back to their app. */
     invite_reply: (client: Client, msg: any) => {
