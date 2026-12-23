@@ -17,11 +17,11 @@
 import { createHash } from "node:crypto";
 import type { SocialStore, PlayerRecord, Patch } from "./SocialStore.ts";
 
-/** The most friends a player may have (asked for, 2026-12-18: 30; it was
- *  100). A request or accept past it is answered my_list_full /
+/** The most friends a player may have (asked for, 2026-12-23: 100; it
+ *  was 30 from 2026-12-18). A request or accept past it is answered my_list_full /
  *  their_list_full, which every app already shows. A player who already
  *  has more keeps them all, and can add no one until they are under it. */
-export const MAX_FRIENDS = 30;
+export const MAX_FRIENDS = 100;
 export const MAX_INBOX = 50;
 export const MAX_OUTBOX = 50;
 export const NAME_MAX = 24;
