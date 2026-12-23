@@ -68,6 +68,67 @@ assert.equal(await backup.grants("g0000"), null);
 assert.equal(await backup.load("g0000"), null);
 console.log("backup: logic ok");
 
+// a phone's upload is answered only once Firebase has it (Backup#commit)
+{
+  const db2 = new MemoryBackupDb();
+  const b2 = new Backup(db2);
+  let answered = false;
+  const one = b2.commit("gphone1", { "profiles/p1": rec(11) }).then((r) => { answered = true; return r; });
+  const two = b2.commit("gphone2", { device: rec(2) });
+  assert.equal(answered, false, "not answered before the write");
+  assert.equal(db2.writes, 0);
+  assert.deepEqual(await one, { ok: true, held: 1, written: true });
+  await two;
+  assert.equal(db2.writes, 1, "uploads that arrive together go out as one update");
+  assert.equal(db2.data.pgPlayers.gphone1.profiles.p1.summary.stage, 11, "written when it is answered");
+  assert.equal(b2.pending.size, 0);
+
+  // a failed write: answered 503 (the phone keeps it), and kept here too
+  db2.fail = true;
+  await assert.rejects(b2.commit("gphone1", { "profiles/p1": rec(12) }), (e: any) => e instanceof BackupError && e.status === 503);
+  assert.equal(b2.pending.size, 1, "still queued for the next write");
+  db2.fail = false;
+  await b2.commit("gphone1", { "profiles/p1": rec(13) });
+  assert.equal(db2.data.pgPlayers.gphone1.profiles.p1.summary.stage, 13, "the newest wins");
+
+  // bad input still refused at once
+  await assert.rejects(b2.commit("../x", { device: rec(1) }), (e: any) => e instanceof BackupError && e.reason === "bad_player");
+
+  // a write that takes too long: 503, never a false "ok"; written later all the same
+  let release!: () => void;
+  const slow = new MemoryBackupDb();
+  const realUpdate = slow.update.bind(slow);
+  slow.update = async (patch) => { await new Promise<void>((r) => { release = r; }); return realUpdate(patch); };
+  const b3 = new Backup(slow);
+  await assert.rejects(b3.commit("gslow1", { device: rec(1) }, { timeoutMs: 300 }), (e: any) => e.status === 503);
+  assert.equal(b3.stats().timedOutUploads, 1);
+  release();
+  await b3.flushing;
+  assert.ok(slow.data.pgPlayers.gslow1, "the slow write still lands");
+
+  // an upload that arrives while a write runs waits for its own, later write
+  const gated = new MemoryBackupDb();
+  const gatedUpdate = gated.update.bind(gated);
+  let open!: () => void;
+  let firstCall = true;
+  gated.update = async (patch) => {
+    if (firstCall) { firstCall = false; await new Promise<void>((r) => { open = r; }); }
+    return gatedUpdate(patch);
+  };
+  const b4 = new Backup(gated);
+  const first = b4.commit("ggate01", { "profiles/p1": rec(20) });
+  await new Promise((r) => setTimeout(r, 300));   // the first write is running
+  let secondDone = false;
+  const second = b4.commit("ggate01", { "profiles/p1": rec(21) }).then(() => { secondDone = true; });
+  open();
+  await first;
+  assert.equal(secondDone, false, "not answered by the write that started before it");
+  await second;
+  assert.equal(gated.data.pgPlayers.ggate01.profiles.p1.summary.stage, 21);
+  assert.equal(gated.writes, 2);
+  console.log("backup: written before acknowledged ok");
+}
+
 const server = process.env.SERVER;
 if (server) {
   const post = async (path: string, body: unknown) => {

@@ -45,7 +45,8 @@ export function mountBackup(app: any, backupReady: Promise<Backup> = backupFromE
   };
   const route = (path: string, run: (b: any, backup: Backup, owner: unknown) => Promise<unknown> | unknown, maxBody?: number) =>
     jsonRoute(app, "/backup", path, async (b) => run(b, await backupReady, await ownerOfCall(b, accounts)), { perIp, maxBody, extraLimit });
-  route("save", (b, backup, owner) => backup.save(owner, b.records), MAX_BODY_BYTES);
+  // answered once Firebase has the records, never before (Backup#commit)
+  route("save", (b, backup, owner) => backup.commit(owner, b.records), MAX_BODY_BYTES);
   route("load", async (_b, backup, owner) => ({ backup: await backup.load(owner) }));
   route("grants", async (_b, backup, owner) => ({ grants: await backup.grants(owner) }));
   route("claim", (b, backup, owner) => backup.claim(owner, b.grant));
