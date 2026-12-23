@@ -202,6 +202,53 @@ export class Social {
     return this.#state(me, rec, "removed");
   }
 
+  /** Whether `secret` is `id`'s (a phone proving an identity is its own). */
+  async owns(id: unknown, secret: unknown): Promise<boolean> {
+    if (typeof id !== "string" || !ID_RE.test(id) || typeof secret !== "string" || !SECRET_RE.test(secret)) return false;
+    const rec = await this.store.player(id);
+    return !!rec && rec.secretHash === hash(secret);
+  }
+
+  /**
+   * Removes these identities from friends altogether (their account was
+   * deleted, src/account): each one's record and friend code, its friends
+   * list and requests, and its place in every other player's list and
+   * requests. Those players are told, so their open lists drop it at once.
+   * Trusted: the caller has checked the ids are the account's. Idempotent.
+   * Returns how many identities had a record.
+   */
+  async forget(ids: string[]): Promise<number> {
+    const mine = [...new Set(ids.filter((id) => typeof id === "string" && ID_RE.test(id)))];
+    if (!mine.length) return 0;
+    const patch: Patch = {};
+    const touched = new Set<string>();
+    let found = 0;
+    for (const id of mine) {
+      const [rec, friends, inbox, outbox] = await Promise.all([
+        this.store.player(id), this.store.map(`friends/${id}`), this.store.map(`inbox/${id}`), this.store.map(`outbox/${id}`),
+      ]);
+      if (rec) {
+        found++;
+        if (rec.code && (await this.store.codeOwner(rec.code)) === id) patch[`codes/${rec.code}`] = null;
+      }
+      patch[`players/${id}`] = null;
+      patch[`friends/${id}`] = null;
+      patch[`inbox/${id}`] = null;
+      patch[`outbox/${id}`] = null;
+      for (const f of Object.keys(friends)) { patch[`friends/${f}/${id}`] = null; touched.add(f); }
+      for (const from of Object.keys(inbox)) { patch[`outbox/${from}/${id}`] = null; touched.add(from); }
+      for (const to of Object.keys(outbox)) { patch[`inbox/${to}/${id}`] = null; touched.add(to); }
+    }
+    // one update; Firebase refuses a path together with one inside it (two
+    // forgotten ids that were friends), and the outer one covers the inner
+    const paths = Object.keys(patch);
+    for (const p of paths) if (paths.some((q) => q !== p && p.startsWith(`${q}/`))) delete patch[p];
+    await this.store.update(patch);
+    for (const id of mine) touched.delete(id);
+    if (touched.size) for (const id of mine) this.#tell([...touched], id);
+    return found;
+  }
+
   /** Both sides of a friendship, and the requests between them cleared. */
   #befriend(a: string, b: string): Patch {
     const since = this.now();

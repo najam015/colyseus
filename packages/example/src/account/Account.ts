@@ -68,6 +68,15 @@ function furthest(backup: any): [number, number] {
   }
   return best;
 }
+/** The friends identities (src/social) in a backup's profile saves. */
+export function friendIdsOf(backup: any): string[] {
+  const out: string[] = [];
+  for (const rec of Object.values<any>(backup?.profiles ?? {})) {
+    const id = parseSave(rec)?.social?.id;
+    if (typeof id === "string") out.push(id);
+  }
+  return out;
+}
 const progressAhead = (a: [number, number], b: [number, number]) => a[0] > b[0] || (a[0] === b[0] && a[1] > b[1]);
 
 export interface PublicAccount {
@@ -90,6 +99,10 @@ export class Accounts {
   /** session hash → { accId, provider } (or null: known not to exist). */
   cache = new Map<string, { accId: string; provider: Provider } | null>();
   seenToday = new Map<string, number>();
+
+  /** Friends (src/social), set once both are ready (app.config.ts): an
+   *  account's friends identities go with it when it is deleted. */
+  social: { owns(id: unknown, secret: unknown): Promise<boolean>; forget(ids: string[]): Promise<number> } | null = null;
 
   constructor({ db, verifier, backup = null, apple = null, cipher = null, now = Date.now }:
     { db: BackupDb; verifier: TokenVerifier; backup?: Backup | null; apple?: AppleConfig | null; cipher?: Cipher | null; now?: () => number }) {
@@ -253,11 +266,30 @@ export class Accounts {
 
   /** Deletes the account: its sign-ins, every session, its cloud copy, its
    *  grants and set-aside games — and revokes Apple's token. The phone keeps
-   *  its own game. */
-  async remove(session: unknown) {
+   *  its own game.
+   *
+   *  Its friends identities go too (src/social: record, friend code, lists,
+   *  requests, and its place in other players' lists): every one in the
+   *  account's backup, and any the phone sends (`friends: [{ id, secret }]`,
+   *  one made since its last upload) whose secret is right. They are
+   *  removed FIRST: if that fails nothing is deleted, and the player can
+   *  try again. */
+  async remove(session: unknown, friends: unknown = null) {
     const { accId } = await this.resolve(session);
     const acc = (await this.db.get(`accounts/${accId}`)) ?? {};
     const owner = acc.owner ?? ownerOf(accId);
+    if (this.social) {
+      const ids = new Set(friendIdsOf(this.backup ? await this.backup.load(owner) : await this.db.get(`pgPlayers/${owner}`)));
+      for (const f of Array.isArray(friends) ? friends.slice(0, 12) : []) {
+        if (f && typeof f === "object" && await this.social.owns(f.id, f.secret)) ids.add(f.id);
+      }
+      try {
+        await this.social.forget([...ids]);
+      } catch (err) {
+        console.error("[account] delete: friends not removed, account kept:", (err as any)?.message ?? err);
+        throw new AccountError(503, "unavailable");
+      }
+    }
     const patch: Record<string, unknown> = {
       [`accounts/${accId}`]: null,
       [`pgPlayers/${owner}`]: null,

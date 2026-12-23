@@ -10,6 +10,8 @@ import { TokenVerifier } from "../src/account/verify.ts";
 import { Accounts, AccountError, ownerOf } from "../src/account/Account.ts";
 import { Backup, MemoryBackupDb } from "../src/backup/Backup.ts";
 import { tokenCipher } from "../src/account/apple.ts";
+import { Social } from "../src/social/Social.ts";
+import { MemoryStore } from "../src/social/SocialStore.ts";
 
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const jwk = { ...publicKey.export({ format: "jwk" }), kid: "k1", alg: "RS256", use: "sig" };
@@ -177,6 +179,60 @@ assert.equal(again.isNew, true, "signing in after deleting starts a new account"
 const cipher = tokenCipher("ab".repeat(32))!;
 assert.equal(cipher.open(cipher.seal("apple-refresh")), "apple-refresh");
 assert.equal(tokenCipher("short"), null);
+
+// ── a deleted account takes its friends identities with it ─────────────
+{
+  const sdb = new MemoryBackupDb();
+  const sb = new Backup(sdb, () => clock);
+  const acc2 = new Accounts({ db: sdb, verifier, backup: sb, now: () => clock });
+  const store = new MemoryStore();
+  const social = new Social(store, () => clock);
+  const told: string[][] = [];
+  social.notify = (ids) => { told.push(ids); };
+  acc2.social = social;
+  // as Firebase: one update may not hold a path and a path inside it
+  const plainUpdate = store.update.bind(store);
+  store.update = async (patch) => {
+    const paths = Object.keys(patch);
+    for (const p of paths) assert.ok(!paths.some((q) => q !== p && p.startsWith(`${q}/`)), `overlapping paths in one update: ${p}`);
+    return plainUpdate(patch);
+  };
+  const id = (c: string) => c.repeat(20), secret = (c: string) => c.repeat(32);
+  const [A, B, C, D, E, F] = ["a", "b", "c", "d", "e", "f"];
+  for (const p of [A, B, C, D, E, F]) await social.hello(id(p), secret(p), { name: p });
+  const codeOf = async (p: string) => (await store.player(id(p)))!.code;
+  // A (in the account's backup) is friends with B and with E; A asked C; D asked A
+  await social.request(id(A), secret(A), null, id(B)); await social.respond(id(B), secret(B), id(A), true);
+  await social.request(id(A), secret(A), null, id(E)); await social.respond(id(E), secret(E), id(A), true);
+  await social.request(id(A), secret(A), null, id(C));
+  await social.request(id(D), secret(D), null, id(A));
+  const aCode = await codeOf(A);
+  const s1 = await acc2.signIn({ provider: "google", idToken: gToken("g-friends"), platform: "android" });
+  await sb.commit(await acc2.owner(s1.session), { "profiles/p1": { summary: { stage: 3 }, save: JSON.stringify({ stage: 3, social: { id: id(A), secret: secret(A) } }) } });
+  told.length = 0;
+  // E: made on the phone since the last upload (sent with its secret); F: someone else's, wrong secret
+  await acc2.remove(s1.session, [{ id: id(E), secret: secret(E) }, { id: id(F), secret: secret(A) }]);
+  assert.equal(await store.player(id(A)), null, "the backup's identity is gone");
+  assert.equal(await store.codeOwner(aCode), null, "and its friend code");
+  assert.equal(await store.player(id(E)), null, "the phone's own identity is gone");
+  assert.ok(await store.player(id(F)), "an identity with the wrong secret is left alone");
+  assert.deepEqual(await store.map(`friends/${id(B)}`), {}, "gone from a friend's list");
+  assert.deepEqual(await store.map(`inbox/${id(C)}`), {}, "its request to C is gone");
+  assert.deepEqual(await store.map(`outbox/${id(D)}`), {}, "D's request to it is gone");
+  assert.ok(told.some((ids) => ids.includes(id(B))), "B's open list is told");
+  assert.equal((await social.hello(id(B), secret(B))).friends.length, 0);
+  assert.equal(await sdb.get("accounts/" + Object.keys((await sdb.get("accounts")) ?? {})[0]), null, "the account is gone");
+  assert.equal(await social.forget([id(A)]), 0, "idempotent");
+
+  // friends cannot be removed (store down): the account is kept, to try again
+  const s2 = await acc2.signIn({ provider: "google", idToken: gToken("g-friends-2"), platform: "android" });
+  const realUpdate = store.update.bind(store);
+  store.update = async () => { throw new Error("store down"); };
+  await rejects(acc2.remove(s2.session, [{ id: id(B), secret: secret(B) }]), "unavailable");
+  store.update = realUpdate;
+  assert.ok((await acc2.me(s2.session)).account, "still there");
+  assert.ok(await store.player(id(B)), "and nothing removed");
+}
 
 console.log("account: all checks passed");
 

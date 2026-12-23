@@ -356,6 +356,8 @@ export const server = config({
     // phone's backup is filed under its account
     const backupReady = backupFromEnv();
     const accounts = mountAccount(app, accountsFromEnv(backupReady));
+    // a deleted account's friends identities go with it (Accounts#remove)
+    void Promise.all([accounts, social]).then(([a, s]) => { a.social = s; }, () => {});
     backup = mountBackup(app, backupReady, accounts);
     // invite and earn (src/referral): signed-in players only
     mountReferral(app, referralsFromEnv(accounts, backupReady));
