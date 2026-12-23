@@ -8,7 +8,7 @@ import { generateKeyPairSync, sign } from "node:crypto";
 import { TokenVerifier } from "../src/account/verify.ts";
 import { Accounts, ownerOf } from "../src/account/Account.ts";
 import { Backup, MemoryBackupDb } from "../src/backup/Backup.ts";
-import { Referrals, REFERRAL_REWARD, CLAIM_WINDOW_MS } from "../src/referral/Referral.ts";
+import { Referrals, REFERRAL_REWARD, CLAIM_WINDOW_MS, MONTHLY_CAP, monthKey } from "../src/referral/Referral.ts";
 
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const jwk = { ...publicKey.export({ format: "jwk" }), kid: "k1", alg: "RS256", use: "sig" };
@@ -54,7 +54,7 @@ assert.equal((await referrals.claim(bob, "zzzz-zzzz")).outcome, "not_found");
 assert.equal((await referrals.claim(ann, me.code)).outcome, "self");
 // typed loosely: case and dashes forgiven
 const typed = `${me.code.slice(0, 4).toLowerCase()}-${me.code.slice(4)}`;
-assert.deepEqual(await referrals.claim(bob, typed), { outcome: "ok", reward: REFERRAL_REWARD });
+assert.deepEqual(await referrals.claim(bob, typed), { outcome: "ok", reward: REFERRAL_REWARD, inviterPaid: true });
 // both paid, as grants the phones apply
 const annId = await accOf(ann), bobId = await accOf(bob);
 assert.equal(db.data.pgGrants[ownerOf(annId)][`ref_${bobId}`].crystals, REFERRAL_REWARD);
@@ -90,13 +90,42 @@ await playTo(ann, 30, "ann-phone");
 await playTo(fay, 3, "ann-phone");
 assert.equal((await referrals.claim(fay, me.code)).outcome, "self");
 
-// no cap: many friends, each paid
+// many friends, each paid
 for (const sub of ["g1", "g2", "g3", "g4", "g5"]) {
   const s = await signIn(sub);
   await playTo(s, 2);
   assert.equal((await referrals.claim(s, me.code)).outcome, "ok");
 }
 assert.equal((await referrals.me(ann)).joined, 6);
+assert.equal((await referrals.me(ann)).monthLeft, MONTHLY_CAP - 6, "six paid this month");
+
+// at most MONTHLY_CAP inviter rewards a calendar month: past it the friend
+// still joins and is paid, the inviter is not; a new month pays again
+const hal = await signIn("hal");
+const halCode = (await referrals.me(hal)).code, halId = await accOf(hal);
+const grantsOfHal = () => Object.keys(db.data.pgGrants?.[ownerOf(halId)] ?? {}).filter((k) => k.startsWith("ref_")).length;
+for (let i = 0; i < MONTHLY_CAP; i++) {
+  const s = await signIn(`h${i}`);
+  await playTo(s, 2);
+  assert.equal((await referrals.claim(s, halCode)).inviterPaid, true);
+}
+assert.equal((await referrals.me(hal)).monthLeft, 0);
+const over = await signIn("h-over");
+await playTo(over, 2);
+assert.deepEqual(await referrals.claim(over, halCode), { outcome: "ok", reward: REFERRAL_REWARD, inviterPaid: false });
+assert.equal(db.data.pgGrants[ownerOf(await accOf(over))].ref_welcome.crystals, REFERRAL_REWARD, "the friend is still paid");
+assert.equal(grantsOfHal(), MONTHLY_CAP);
+assert.equal((await referrals.me(hal)).joined, MONTHLY_CAP + 1);
+const month = monthKey(clock);
+clock += 32 * 24 * 3_600_000;
+assert.notEqual(monthKey(clock), month);
+assert.equal((await referrals.me(hal)).monthLeft, MONTHLY_CAP);
+const next = await signIn("h-next");
+await playTo(next, 2);
+assert.equal((await referrals.claim(next, halCode)).inviterPaid, true);
+assert.equal(grantsOfHal(), MONTHLY_CAP + 1);
+assert.equal((await referrals.me(hal)).monthLeft, MONTHLY_CAP - 1);
+assert.equal(monthKey(Date.UTC(2026, 11, 31, 23, 59)), "2026-12");
 
 // deleting the inviter frees their code
 await accounts.remove(ann);

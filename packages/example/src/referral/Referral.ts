@@ -13,11 +13,14 @@
  *  - only a new game: an account at most CLAIM_WINDOW_MS old whose furthest
  *    stage is past stage 1 and at most MAX_STAGE;
  *  - never yourself: not your own code, nor a game with the inviter's lineage.
- * There is no cap on how many friends one player may invite (asked for).
+ *  - an inviter is paid for at most MONTHLY_CAP friends a calendar month
+ *    (UTC); a friend past it still joins and still gets their own reward,
+ *    only the inviter's is not paid (a farm of new accounts pays at most
+ *    that much a month).
  *
  * Firebase (server-written only):
  *   referralCodes/{CODE}              accId
- *   accounts/{accId}/referral         { code, joined }
+ *   accounts/{accId}/referral         { code, joined, month: { key: "YYYY-MM", paid } }
  *   accounts/{accId}/referredBy       inviter's accId
  *   referrals/{inviterAccId}/{accId}  when they joined
  *   referralUsed/{sha256(provider:sub)} { at }
@@ -33,6 +36,12 @@ export const CLAIM_WINDOW_MS = 7 * 24 * 3_600_000;
 export const MAX_STAGE = 20;
 /** Stage 1 cleared: the highest stage is at least 2. */
 export const MIN_STAGE = 2;
+/** Inviter rewards paid per calendar month (UTC), per inviter. */
+export const MONTHLY_CAP = 20;
+/** The calendar month (UTC) of `at`: "2026-12". */
+export const monthKey = (at: number) => new Date(at).toISOString().slice(0, 7);
+/** Inviter rewards already paid in `at`'s month. */
+const paidIn = (referral: any, at: number) => (referral?.month?.key === monthKey(at) ? Number(referral.month.paid) || 0 : 0);
 /** The friends' code alphabet: no 0/O/1/I/L. */
 export const CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 export const CODE_LENGTH = 8;
@@ -109,11 +118,12 @@ export class Referrals {
     const code = acc.referral?.code ?? await this.#newCode(accId);
     const young = this.now() - (acc.createdAt ?? 0) <= CLAIM_WINDOW_MS;
     const canClaim = young && !!(await this.#used(acc));
-    return { code, joined: acc.referral?.joined ?? 0, reward: REFERRAL_REWARD, canClaim };
+    const monthLeft = Math.max(0, MONTHLY_CAP - paidIn(acc.referral, this.now()));
+    return { code, joined: acc.referral?.joined ?? 0, reward: REFERRAL_REWARD, canClaim, monthCap: MONTHLY_CAP, monthLeft };
   }
 
   /** The caller (invited) claims `code`: both are paid, once (see the header). */
-  async claim(session: unknown, rawCode: unknown): Promise<{ outcome: ClaimOutcome; reward?: number }> {
+  async claim(session: unknown, rawCode: unknown): Promise<{ outcome: ClaimOutcome; reward?: number; inviterPaid?: boolean }> {
     const { accId } = await this.accounts.resolve(session);
     const code = normalizeCode(rawCode);
     if (!codeOk(code)) return { outcome: "not_found" };
@@ -133,15 +143,20 @@ export class Referrals {
     if (line && line === lineageOf(theirs)) return { outcome: "self" };
     const at = this.now();
     const grant = (reason: string) => ({ crystals: REFERRAL_REWARD, reason, at });
+    const paid = paidIn(inviterAcc.referral, at);
+    const inviterPaid = paid < MONTHLY_CAP;
     const patch: Record<string, unknown> = {
       [`accounts/${accId}/referredBy`]: inviter,
       [`referrals/${inviter}/${accId}`]: at,
       [`accounts/${inviter}/referral/joined`]: (inviterAcc.referral?.joined ?? 0) + 1,
-      [`pgGrants/${ownerOf(inviter)}/ref_${accId}`]: grant("referral_inviter"),
       [`pgGrants/${ownerOf(accId)}/ref_welcome`]: grant("referral_invitee"),
     };
+    if (inviterPaid) {
+      patch[`pgGrants/${ownerOf(inviter)}/ref_${accId}`] = grant("referral_inviter");
+      patch[`accounts/${inviter}/referral/month`] = { key: monthKey(at), paid: paid + 1 };
+    }
     for (const k of keys) patch[`referralUsed/${k}`] = { at };
     await this.db.update(patch);
-    return { outcome: "ok", reward: REFERRAL_REWARD };
+    return { outcome: "ok", reward: REFERRAL_REWARD, inviterPaid };
   }
 }
