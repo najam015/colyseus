@@ -5,7 +5,7 @@
  *   SERVER=http://localhost:2567 npm run test:backup
  */
 import assert from "node:assert/strict";
-import { Backup, MemoryBackupDb, FLUSH_MS, BackupError } from "../src/backup/Backup.ts";
+import { Backup, MemoryBackupDb, FLUSH_MS, BackupError, FLOOR_TTL_MS, GUARD_WAIVE_MS, progressOf } from "../src/backup/Backup.ts";
 
 let clock = 1_000_000;
 const db = new MemoryBackupDb();
@@ -127,6 +127,90 @@ console.log("backup: logic ok");
   assert.equal(gated.data.pgPlayers.ggate01.profiles.p1.summary.stage, 21);
   assert.equal(gated.writes, 2);
   console.log("backup: written before acknowledged ok");
+}
+
+// the progress guard: a profile behind the kept one is left out (Backup#commit)
+{
+  let t = 5_000_000;
+  const db5 = new MemoryBackupDb();
+  const b5 = new Backup(db5, () => t);
+  const prof = (stage: number, fort = 1, miner = 1, extra: any = {}) => {
+    const st = { stage, highestStage: stage, fortLevel: fort, mineralLevel: miner, coins: extra.coins ?? 0 };
+    return { summary: { stage, highestStage: stage, fortLevel: fort, minerLevel: miner }, save: JSON.stringify(st) };
+  };
+  const at = (pg: string, k = "p1") => db5.data.pgPlayers[pg]?.profiles?.[k];
+  const saved = (pg: string, k = "p1") => JSON.parse(at(pg, k).save);
+  assert.deepEqual(progressOf(prof(7, 3, 4)), { stage: 7, fort: 3, miner: 4 });
+  assert.deepEqual(progressOf({ summary: { stage: 5, fortLevel: 2 }, save: "not json" }), { stage: 5, fort: 2, miner: 1 }, "the summary when the save is not JSON");
+
+  // nothing stored: anything goes
+  assert.equal((await b5.commit("gguard01", { "profiles/p1": prof(20, 5, 6) })).rejected, undefined);
+  t += FLOOR_TTL_MS + 1;   // judged against Firebase alone from here
+  // behind in stage: left out, the device record still written, answered ok
+  const r1 = await b5.commit("gguard01", { "profiles/p1": prof(19, 5, 6), device: rec(1) });
+  assert.deepEqual(r1.rejected, ["profiles/p1"]);
+  assert.equal(r1.ok, true, "still ok: no phone retries it");
+  assert.equal(saved("gguard01").stage, 20, "stage 19 never replaces 20");
+  assert.ok(db5.data.pgPlayers.gguard01.device, "the rest of the upload is written");
+  // behind in fort, or in miner, alone
+  assert.deepEqual((await b5.commit("gguard01", { "profiles/p1": prof(25, 4, 6) })).rejected, ["profiles/p1"], "fort behind");
+  assert.deepEqual((await b5.commit("gguard01", { "profiles/p1": prof(25, 5, 5) })).rejected, ["profiles/p1"], "miner behind");
+  assert.equal(saved("gguard01").stage, 20);
+  // equal: taken (coins change inside a stage); ahead: taken
+  assert.equal((await b5.commit("gguard01", { "profiles/p1": prof(20, 5, 6, { coins: 99 }) })).rejected, undefined);
+  assert.equal(saved("gguard01").coins, 99, "the same stage, fort and miner are written");
+  await b5.commit("gguard01", { "profiles/p1": prof(21, 5, 7) });
+  assert.equal(saved("gguard01").stage, 21);
+  // only the profile behind is left out; another profile and slot go on
+  const r2 = await b5.commit("gguard01", { "profiles/p1": prof(3), "profiles/p2": prof(3) });
+  assert.deepEqual(r2.rejected, ["profiles/p1"]);
+  assert.equal(saved("gguard01", "p2").stage, 3, "a new profile slot is not held back by p1");
+  // nothing but a rejected record: no write at all
+  const writes = db5.writes;
+  await b5.commit("gguard01", { "profiles/p1": prof(1) });
+  assert.equal(db5.writes, writes, "nothing written");
+  assert.equal(b5.stats().rejectedBehind, 5);
+
+  // a record from an older app (long summary, no highestStage) is guarded by its stage
+  await db5.update({ "pgPlayers/gguard02/profiles/p1": { summary: { stage: 40, fortLevel: 9, minerLevel: 9 }, save: "{}" } });
+  assert.deepEqual((await b5.commit("gguard02", { "profiles/p1": prof(39, 9, 9) })).rejected, ["profiles/p1"]);
+  assert.equal(at("gguard02").summary.stage, 40);
+
+  // two uploads at once, the newer first to land: the older (behind) loses
+  const [x, y] = await Promise.all([
+    b5.commit("gguard03", { "profiles/p1": prof(30) }),
+    b5.commit("gguard03", { "profiles/p1": prof(10) }),
+  ]);
+  assert.equal(x.rejected, undefined);
+  assert.deepEqual(y.rejected, ["profiles/p1"], "judged against the upload just taken");
+  assert.equal(saved("gguard03").stage, 30);
+  // a write that failed and waits here counts as kept
+  db5.fail = true;
+  await assert.rejects(b5.commit("gguard03", { "profiles/p1": prof(35) }), (e: any) => e.status === 503);
+  t += FLOOR_TTL_MS + 1;
+  db5.fail = false;
+  assert.deepEqual((await b5.commit("gguard03", { "profiles/p1": prof(31) })).rejected, ["profiles/p1"], "not behind the waiting 35");
+  await b5.flush({ all: true });
+  assert.equal(saved("gguard03").stage, 35);
+  // forget(): the server removed the record (account release / delete)
+  await db5.update({ "pgPlayers/gguard03": null });
+  b5.forget("gguard03");
+  assert.equal((await b5.commit("gguard03", { "profiles/p1": prof(1) })).rejected, undefined, "a fresh game after the record is gone");
+
+  // an account that chose the phone's game: let through for GUARD_WAIVE_MS
+  await db5.update({ "pgPlayers/a_acc1/profiles/p1": prof(50, 9, 9) });
+  assert.deepEqual((await b5.commit("a_acc1", { "profiles/p1": prof(5) })).rejected, ["profiles/p1"]);
+  await db5.update({ [`accountSnapshots/acc1/${t}`]: { keep: "account", setAsideAt: t, game: {} } });
+  assert.deepEqual((await b5.commit("a_acc1", { "profiles/p1": prof(5) })).rejected, ["profiles/p1"], "keeping the account waives nothing");
+  await db5.update({ [`accountSnapshots/acc1/${t + 1}`]: { keep: "phone", setAsideAt: t + 1, game: {} } });
+  assert.equal((await b5.commit("a_acc1", { "profiles/p1": prof(5) })).rejected, undefined, "the phone's game, chosen");
+  assert.equal(saved("a_acc1").stage, 5);
+  t += GUARD_WAIVE_MS + FLOOR_TTL_MS;
+  assert.deepEqual((await b5.commit("a_acc1", { "profiles/p1": prof(4) })).rejected, ["profiles/p1"], "and guarded again after");
+  // a Play Games id never gets the waiver
+  await db5.update({ [`accountSnapshots/gguard01/${t}`]: { keep: "phone", setAsideAt: t, game: {} } });
+  assert.deepEqual((await b5.commit("gguard01", { "profiles/p1": prof(1) })).rejected, ["profiles/p1"]);
+  console.log("backup: progress guard ok");
 }
 
 const server = process.env.SERVER;

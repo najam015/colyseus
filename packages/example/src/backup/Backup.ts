@@ -31,6 +31,18 @@
  *
  * The player id is the Play Games id the phone reports — taken on trust,
  * as before (verifying it with Google is the plan's next step).
+ *
+ * PROGRESS GUARD (2026-12-24): a phone's profile record is written only if
+ * it is not behind the one already kept — its highest stage, fort level and
+ * miner level each at least the stored ones (equal is fine: coins, cards and
+ * the like change within a stage). One that is behind (a phone that lost its
+ * save, an older copy on a second phone) is left out and the rest of the
+ * upload is written; the answer is still ok, with the paths left out in
+ * `rejected`, so no app — old or new — retries it in a loop. The one
+ * deliberate step back, a signed-in player choosing the phone's game over the
+ * account's (src/account `choose`, keep "phone"), is let through for
+ * GUARD_WAIVE_MS after that choice. Records the server writes itself
+ * (`save`, the sign-in copies) are not guarded.
  */
 
 /** How long a record may wait here before it is written. */
@@ -49,6 +61,36 @@ export const MAX_PENDING_PLAYERS = 5_000;
 /** A record's largest size (its JSON), and the request's. */
 export const MAX_RECORD_CHARS = 1_500_000;
 export const MAX_BODY_BYTES = 3_000_000;
+
+/** How long, after a player chose the phone's game over the account's, a
+ *  record behind the stored one is still taken (Accounts#choose). */
+export const GUARD_WAIVE_MS = 30 * 60_000;
+/** How long the stats of an accepted record stand in for the stored ones
+ *  (a write still under way, or two uploads at once). */
+export const FLOOR_TTL_MS = 2 * 60_000;
+
+/** The three numbers a record may never go below. */
+export interface Progress { stage: number; fort: number; miner: number }
+
+const level = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+/** What a phone's record says the profile has reached: from its whole save
+ *  (what a restore reads), else its summary. */
+export function progressOf(rec: any): Progress {
+  let st: any = null;
+  try { st = JSON.parse(rec?.save ?? "null"); } catch { /* not JSON: the summary */ }
+  if (st && typeof st === "object") {
+    return { stage: level(st.highestStage) ?? level(st.stage) ?? 1, fort: level(st.fortLevel) ?? 1, miner: level(st.mineralLevel) ?? 1 };
+  }
+  const s = rec?.summary ?? {};
+  return { stage: level(s.highestStage) ?? level(s.stage) ?? 1, fort: level(s.fortLevel) ?? 1, miner: level(s.minerLevel) ?? 1 };
+}
+
+/** Whether `p` is behind `floor` in any of the three. */
+export const behind = (p: Progress, floor: Progress) => p.stage < floor.stage || p.fort < floor.fort || p.miner < floor.miner;
+
+const higher = (a: Progress | null, b: Progress | null): Progress | null =>
+  !a ? b : !b ? a : { stage: Math.max(a.stage, b.stage), fort: Math.max(a.fort, b.fort), miner: Math.max(a.miner, b.miner) };
 
 /** A Play Games player id (and nothing that is not a safe database key). */
 const PLAYER_RE = /^[A-Za-z0-9_:-]{4,64}$/;
@@ -136,6 +178,12 @@ export class Backup {
   written = 0;
   failures = 0;
   timeouts = 0;
+  /** Profile records left out for being behind (the progress guard). */
+  rejected = 0;
+  /** What was last accepted, by player and path, with when. */
+  floors = new Map<string, Map<string, { p: Progress; at: number }>>();
+  /** When a rejection was last logged, by player/path (one line in 10 min). */
+  loggedAt = new Map<string, number>();
 
   constructor(db: BackupDb, now: () => number = Date.now) { this.db = db; this.now = now; }
 
@@ -145,9 +193,13 @@ export class Backup {
    * 503 BackupError when the write failed or took longer than
    * COMMIT_TIMEOUT_MS; the records stay queued either way.
    */
-  async commit(pg: unknown, records: unknown, { timeoutMs = COMMIT_TIMEOUT_MS } = {}): Promise<{ ok: true; held: number; written: true }> {
-    const { held } = this.save(pg, records);
-    const player = pg as string;
+  async commit(pg: unknown, records: unknown, { timeoutMs = COMMIT_TIMEOUT_MS } = {}): Promise<{ ok: true; held: number; written: true; rejected?: string[] }> {
+    const player = checkPlayer(pg);
+    const clean = this.#clean(records);
+    const { kept, rejected } = await this.#guard(player, clean);
+    const extra = rejected.length ? { rejected } : {};
+    if (!kept.length) return { ok: true, held: this.pending.get(player)?.records.size ?? 0, written: true, ...extra };
+    const { held } = this.#hold(player, kept);
     let timer: ReturnType<typeof setTimeout> | null = null;
     const written = new Promise<void>((resolve, reject) => {
       const list = this.waiters.get(player) ?? [];
@@ -165,8 +217,77 @@ export class Backup {
     } finally {
       if (timer) clearTimeout(timer);
     }
-    return { ok: true, held, written: true };
+    return { ok: true, held, written: true, ...extra };
   }
+
+  /** The phone's profile records that are not behind what is kept; the
+   *  device record always passes. */
+  async #guard(player: string, clean: (readonly [string, Record<string, unknown>])[]) {
+    const profiles = clean.filter(([path]) => path !== "device");
+    if (!profiles.length) return { kept: clean, rejected: [] as string[] };
+    const stored = await Promise.all(profiles.map(([path]) => this.#stored(player, path)));
+    // what is behind, against the stored record, an upload accepted moments
+    // ago and one still waiting here to be written. Judged and recorded with
+    // no await in between, so two uploads at once are judged in turn
+    const judge = (waived: boolean) => {
+      const now = this.now();
+      const mine = this.floors.get(player) ?? new Map<string, { p: Progress; at: number }>();
+      const waiting = this.pending.get(player)?.records;
+      const rejected: string[] = [];
+      const late: { path: string; p: Progress; floor: Progress }[] = [];
+      profiles.forEach(([path, rec], i) => {
+        const recent = mine.get(path);
+        const queued = waiting?.get(path);
+        const floor = higher(higher(stored[i], recent && now - recent.at < FLOOR_TTL_MS ? recent.p : null), queued ? progressOf(queued) : null);
+        const p = progressOf(rec);
+        if (floor && behind(p, floor) && !waived) { rejected.push(path); late.push({ path, p, floor }); }
+        else mine.set(path, { p, at: now });
+      });
+      return { now, mine, rejected, late };
+    };
+    let j = judge(false);
+    if (j.rejected.length && player.startsWith("a_") && await this.#waived(player)) j = judge(true);
+    const { now, mine, rejected, late } = j;
+    for (const { path, p, floor: f } of late) {
+      this.rejected++;
+      const key = `${player}/${path}`;
+      if (now - (this.loggedAt.get(key) ?? -Infinity) > 10 * 60_000) {
+        this.loggedAt.set(key, now);
+        if (this.loggedAt.size > 10_000) this.loggedAt.delete(this.loggedAt.keys().next().value!);
+        console.warn(`[backup] kept ${key}: the phone's stage ${p.stage} / fort ${p.fort} / miner ${p.miner} is behind ${f.stage} / ${f.fort} / ${f.miner}`);
+      }
+    }
+    if (mine.size) {
+      this.floors.delete(player);   // newest last, so the oldest go first
+      this.floors.set(player, mine);
+      if (this.floors.size > 20_000) this.floors.delete(this.floors.keys().next().value!);
+    }
+    return { kept: clean.filter(([path]) => !rejected.includes(path)), rejected };
+  }
+
+  /** The stored record's progress (its summary's few numbers, not the whole
+   *  record), or null when there is none to keep. */
+  async #stored(player: string, path: string): Promise<Progress | null> {
+    const base = `pgPlayers/${player}/${path}/summary`;
+    const [hi, st, fort, miner] = await Promise.all(["highestStage", "stage", "fortLevel", "minerLevel"].map((k) => this.db.get(`${base}/${k}`)));
+    if (hi == null && st == null && fort == null && miner == null) return null;
+    return { stage: level(hi) ?? level(st) ?? 1, fort: level(fort) ?? 1, miner: level(miner) ?? 1 };
+  }
+
+  /** Whether the account chose its phone's game in the last GUARD_WAIVE_MS
+   *  (Accounts#choose files that choice under accountSnapshots). */
+  async #waived(player: string): Promise<boolean> {
+    if (!player.startsWith("a_")) return false;
+    try {
+      const snaps = (await this.db.get(`accountSnapshots/${player.slice(2)}`)) ?? {};
+      const now = this.now();
+      return Object.values<any>(snaps).some((s) => s?.keep === "phone" && typeof s.setAsideAt === "number" && now - s.setAsideAt < GUARD_WAIVE_MS);
+    } catch { return false; }
+  }
+
+  /** Forgets what was last accepted for the player (its record was removed
+   *  or replaced by the server: src/account release and delete). */
+  forget(player: string) { this.floors.delete(player); }
 
   /** Starts a write of the waiting uploads after BATCH_MS (one at a time). */
   kick() {
@@ -177,6 +298,11 @@ export class Backup {
   /** Takes a phone's records (`{ "device": …, "profiles/p1": … }`): held, then written. */
   save(pg: unknown, records: unknown): { ok: true; held: number } {
     const player = checkPlayer(pg);
+    return this.#hold(player, this.#clean(records));
+  }
+
+  /** The records, checked and stamped (bad input throws). */
+  #clean(records: unknown) {
     if (!records || typeof records !== "object" || Array.isArray(records)) throw new BackupError(400, "bad_records");
     const entries = Object.entries(records as Record<string, unknown>);
     if (!entries.length || entries.length > 12) throw new BackupError(400, "bad_records");
@@ -185,6 +311,11 @@ export class Backup {
       if (!RECORD_RE.test(path)) throw new BackupError(400, "bad_path");
       return [path, cleanRecord(rec, at)] as const;
     });
+    return clean;
+  }
+
+  #hold(player: string, clean: (readonly [string, Record<string, unknown>])[]): { ok: true; held: number } {
+    const at = this.now();
     const w = this.pending.get(player) ?? { records: new Map(), since: at };
     for (const [path, rec] of clean) w.records.set(path, rec);   // a newer one replaces a waiting one
     this.pending.set(player, w);
@@ -269,6 +400,6 @@ export class Backup {
 
   /** For the monitor / logs. */
   stats() {
-    return { waitingPlayers: this.pending.size, waitingUploads: this.waiters.size, writtenPlayers: this.written, failedWrites: this.failures, timedOutUploads: this.timeouts };
+    return { waitingPlayers: this.pending.size, waitingUploads: this.waiters.size, writtenPlayers: this.written, failedWrites: this.failures, timedOutUploads: this.timeouts, rejectedBehind: this.rejected };
   }
 }

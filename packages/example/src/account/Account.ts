@@ -260,6 +260,8 @@ export class Accounts {
     // nothing still waiting here may bring the old record back
     this.backup?.pending.delete(player);
     this.backup?.pending.delete(owner);
+    this.backup?.forget(player);
+    this.backup?.forget(owner);
     await this.db.update(patch);
     return { ok: true, removed: true };
   }
@@ -307,6 +309,7 @@ export class Accounts {
     for (const h of hashes) patch[`accountSessions/${h}`] = null;
     // a backup still waiting to be written must not bring the copy back
     this.backup?.pending.delete(owner);
+    this.backup?.forget(owner);
     await this.db.update(patch);
     for (const h of hashes) this.cache.set(h, null);
     const apple = acc.providers?.apple?.refreshToken;
