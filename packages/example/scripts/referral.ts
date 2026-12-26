@@ -127,6 +127,23 @@ assert.equal(grantsOfHal(), MONTHLY_CAP + 1);
 assert.equal((await referrals.me(hal)).monthLeft, MONTHLY_CAP - 1);
 assert.equal(monthKey(Date.UTC(2026, 11, 31, 23, 59)), "2026-12");
 
+// claims at the same moment are taken one at a time (one invitee, two codes:
+// only one inviter is paid; two invitees, one slot left: only one paid)
+const ivy = await signIn("ivy"), jo = await signIn("jo");
+const [ivyCode, joCode] = [(await referrals.me(ivy)).code, (await referrals.me(jo)).code];
+const kim = await signIn("kim");
+await playTo(kim, 2);
+const both = await Promise.all([referrals.claim(kim, ivyCode), referrals.claim(kim, joCode)]);
+assert.deepEqual(both.map((r) => r.outcome).sort(), ["ok", "used"]);
+assert.equal(db.data.pgGrants[ownerOf(await accOf(ivy))]?.[`ref_${await accOf(kim)}`] && db.data.pgGrants[ownerOf(await accOf(jo))]?.[`ref_${await accOf(kim)}`], undefined, "one inviter paid, not both");
+db.data.accounts[await accOf(ivy)].referral.month = { key: monthKey(clock), paid: MONTHLY_CAP - 1 };
+const [lu, max] = [await signIn("lu"), await signIn("max")];
+await playTo(lu, 2); await playTo(max, 2);
+const race = await Promise.all([referrals.claim(lu, ivyCode), referrals.claim(max, ivyCode)]);
+assert.deepEqual(race.map((r) => r.outcome), ["ok", "ok"], "both invitees are still paid");
+assert.equal(race.filter((r) => r.inviterPaid).length, 1, "the monthly cap holds under a race");
+assert.equal((await referrals.me(ivy)).monthLeft, 0);
+
 // deleting the inviter frees their code
 await accounts.remove(ann);
 const gus = await signIn("gus");

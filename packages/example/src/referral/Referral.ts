@@ -122,8 +122,22 @@ export class Referrals {
     return { code, joined: acc.referral?.joined ?? 0, reward: REFERRAL_REWARD, canClaim, monthCap: MONTHLY_CAP, monthLeft };
   }
 
-  /** The caller (invited) claims `code`: both are paid, once (see the header). */
-  async claim(session: unknown, rawCode: unknown): Promise<{ outcome: ClaimOutcome; reward?: number; inviterPaid?: boolean }> {
+  /** The claim in progress; each next one waits for it. */
+  #queue: Promise<unknown> = Promise.resolve();
+
+  /** The caller (invited) claims `code`: both are paid, once (see the header).
+   *  Claims run one at a time: each reads "claimed yet?" and the month's
+   *  count, then writes, so two at once (a script firing several codes from
+   *  one account, or invitees racing for an inviter's last slot of the month)
+   *  would both pass. The server is one process (ecosystem.config.cjs
+   *  `instances: 1`); with more, this would need a database transaction. */
+  claim(session: unknown, rawCode: unknown): Promise<{ outcome: ClaimOutcome; reward?: number; inviterPaid?: boolean }> {
+    const run = this.#queue.then(() => this.#claim(session, rawCode));
+    this.#queue = run.catch(() => {});
+    return run;
+  }
+
+  async #claim(session: unknown, rawCode: unknown): Promise<{ outcome: ClaimOutcome; reward?: number; inviterPaid?: boolean }> {
     const { accId } = await this.accounts.resolve(session);
     const code = normalizeCode(rawCode);
     if (!codeOk(code)) return { outcome: "not_found" };
