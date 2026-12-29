@@ -15,6 +15,7 @@
  * 5xx, 429) leaves the player signed in.
  */
 import { Accounts } from "./Account.ts";
+import { mountTournaments } from "../tournament/Tournaments.ts";
 import { verifierFromEnv } from "./verify.ts";
 import { appleConfigFromEnv, tokenCipher } from "./apple.ts";
 import type { Backup } from "../backup/Backup.ts";
@@ -42,6 +43,7 @@ export function mountAccount(app: any, ready: Promise<Accounts>) {
   // with the phone's friends identities (src/social), removed with it
   route("delete", (b, a) => a.remove(b.session, b.friends));
   route("release", (b, a) => a.release(b.session, b.player));
+  mountTournaments(app, ready);
   return ready;
 }
 
