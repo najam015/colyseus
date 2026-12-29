@@ -83,14 +83,14 @@ export interface PushRecord { token: string | null; locale: string; tz: number; 
 
 /** Sends one notification; resolves "sent", or "gone" when the token is dead. */
 export interface PushSender {
-  send(msg: { token: string; title: string; body: string; data: Record<string, string>; tag: string }): Promise<"sent" | "gone">;
+  send(msg: { token: string; title: string; body: string; data: Record<string, string>; tag: string; ttl?: number }): Promise<"sent" | "gone">;
 }
 
 /** Firebase Cloud Messaging (firebaseAdmin.ts adminMessaging). */
 export class FcmSender implements PushSender {
   messaging: any;
   constructor(messaging: any) { this.messaging = messaging; }
-  async send({ token, title, body, data, tag }: { token: string; title: string; body: string; data: Record<string, string>; tag: string }) {
+  async send({ token, title, body, data, tag, ttl = 3_600_000 }: { token: string; title: string; body: string; data: Record<string, string>; tag: string; ttl?: number }) {
     try {
       await this.messaging.send({
         token,
@@ -98,7 +98,7 @@ export class FcmSender implements PushSender {
         data,
         // the runtime's "friends" channel and white-silhouette icon (MainActivity.kt,
         // res/drawable/ic_stat_notify.xml); `tag`: a newer one replaces it
-        android: { priority: "high", ttl: 3_600_000, notification: { channelId: "friends", icon: "ic_stat_notify", tag } },
+        android: { priority: "high", ttl, notification: { channelId: "friends", icon: "ic_stat_notify", tag } },
       });
       return "sent" as const;
     } catch (err: any) {
@@ -111,9 +111,9 @@ export class FcmSender implements PushSender {
 
 /** Tests and a server with no Firebase: kept, never sent. */
 export class MemorySender implements PushSender {
-  sent: { token: string; title: string; body: string; data: Record<string, string>; tag: string }[] = [];
+  sent: { token: string; title: string; body: string; data: Record<string, string>; tag: string; ttl?: number }[] = [];
   dead = new Set<string>();
-  async send(msg: { token: string; title: string; body: string; data: Record<string, string>; tag: string }) {
+  async send(msg: { token: string; title: string; body: string; data: Record<string, string>; tag: string; ttl?: number }) {
     if (this.dead.has(msg.token)) return "gone" as const;
     this.sent.push(msg);
     return "sent" as const;

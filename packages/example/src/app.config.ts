@@ -25,7 +25,8 @@ import { MyRoom } from "./MyRoom.ts";
 // per match (created by the queue — never joined by matchmaking).
 import { ArenaQueueRoom } from "./ArenaQueueRoom.ts";
 import { ArenaMatchRoom } from "./ArenaMatchRoom.ts";
-import { mountSocial, mountPush } from "./social/routes.ts";
+import { mountSocial, mountPush, mountReminders } from "./social/routes.ts";
+import { Reminders } from "./social/Reminders.ts";
 import { FriendPush, FcmSender, MemorySender } from "./social/Push.ts";
 import { adminMessaging } from "./firebaseAdmin.ts";
 import { mountBackup, backupFromEnv } from "./backup/routes.ts";
@@ -366,6 +367,9 @@ export const server = config({
     });
     setRoomPush(push);
     mountPush(app, social, push);
+    // reminders to the phone itself (src/social/Reminders.ts): free spins
+    // ready, and the welcome-back gift after 3 and 7 days away
+    mountReminders(app, push.then((p) => new Reminders({ store: p.store, sender: p.sender })));
     // the save backup (src/backup): phones send it here, this server writes
     // it to Firebase a little later — and all of it before shutting down
     // accounts (src/account): optional Google / Apple sign-in; a signed-in

@@ -11,6 +11,7 @@
  */
 import { Social, SocialError } from "./Social.ts";
 import type { FriendPush } from "./Push.ts";
+import { TICK_MS, type Reminders } from "./Reminders.ts";
 import type { SocialStore } from "./SocialStore.ts";
 import { jsonRoute, makeLimiter } from "../http.ts";
 
@@ -53,4 +54,24 @@ export function mountPush(app: any, social: Promise<Social>, push: Promise<Frien
     if (!(await (await social).owns(b?.id, b?.secret))) throw new SocialError(403, "wrong_secret");
     return (await push).register(b.id, { token: b.token, locale: b.locale, tz: b.tz, on: b.on });
   }, { perIp });
+}
+
+/** Reminder registrations per IP per minute (a phone sends one a visit). */
+export const DEVICE_PER_MINUTE = 120;
+
+/**
+ *   POST /push/device { id, secret, token, locale, tz, on, spins, stage, giftFrom }
+ * The phone's own reminder registration (src/social/Reminders.ts), sent on
+ * each visit: its reminders are planned again from now. Guests too; the
+ * phone's id and secret are its own, not a friends identity's.
+ */
+export function mountReminders(app: any, reminders: Promise<Reminders>) {
+  const perIp = makeLimiter(DEVICE_PER_MINUTE, 60_000);
+  jsonRoute(app, "/push", "device", async (b) => (await reminders).register(b), { perIp });
+  // what has come due, every few minutes (the server is one process)
+  void reminders.then((r) => {
+    const timer = setInterval(() => { r.tick().catch((err) => console.warn("[remind] tick:", err?.message ?? err)); }, TICK_MS);
+    (timer as any).unref?.();
+  }, () => {});
+  return reminders;
 }
