@@ -20,12 +20,14 @@ function finish(c: Row, m: Row, winner: string, now: number) {
   if (m.status === "done") return;
   m.status = "done"; m.winner = winner; delete m.seats;
   const loser = winner === m.a ? m.b : m.a;
-  c.players[loser].reward = Math.log2(c.size) - m.round === 0 ? 2 : Math.log2(c.size) - m.round === 1 ? 1 : 0;
+  if (c.mode === "private") c.players[loser].eliminated = true;
+  else c.players[loser].reward = Math.log2(c.size) - m.round === 0 ? 2 : Math.log2(c.size) - m.round === 1 ? 1 : 0;
   const current = rows(c.matches).filter(x => x.round === c.round);
   if (current.every(x => x.status === "done")) {
     const winners = current.map(x => x.winner);
     if (winners.length === 1) {
-      c.players[winner].reward = 3; c.champion = winner; c.status = "complete"; c.ended = now;
+      if (c.mode !== "private") c.players[winner].reward = 3;
+      c.champion = winner; c.status = "complete"; c.ended = now;
     } else begin(c, winners, now);
   }
 }
