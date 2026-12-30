@@ -8,9 +8,11 @@ import type { Accounts } from "../account/Account.ts";
 
 import { REWARDS, WAIT, CHECK_IN, MATCH, RETAIN, rows, fail, active, begin, cancel, advance, report, type Row } from "./Bracket.ts";
 import { register, leaveWaiting, tickCup, catalog, MODE } from "./TournamentModes.ts";
+import { settleLeague, leaderboard, pruneLeagues } from "./Leagues.ts";
+import { mountTournamentAdmin } from "./TournamentAdmin.ts";
 const CONFIG_URL = "https://rexogame.com/app_config/fort_conquer.json";
 let flag = false, checkedAt = 0;
-async function enabled() {
+export async function enabled() {
   if (Date.now() - checkedAt < 30_000) return flag;
   try {
     const res = await fetch(CONFIG_URL, { signal: AbortSignal.timeout(5000), cache: "no-store" });
@@ -60,10 +62,12 @@ export function mountTournaments(app: any, accounts: Promise<Accounts>) {
     const privateCode = randomBytes(4).toString("hex").slice(0,6).toUpperCase();
     const result = await ref.transaction((raw: any) => {
       const state = raw || {}; state.cups ||= {}; state.index ||= {};
+      pruneLeagues(state,now);
       // Prune only completed/cancelled history after one week. Reward grants
       // are persisted separately and are never overwritten by a retry.
       for (const c of rows(state.cups)) {
         tickCup(c, now);
+        settleLeague(state,c,now);
         if (c.ended && now - c.ended > RETAIN && rows(c.players).every(p => p.reward == null || p.granted)) {
           for (const id of Object.keys(c.players)) if (state.index[id] === c.id) delete state.index[id];
           delete state.cups[c.id];
@@ -71,6 +75,7 @@ export function mountTournaments(app: any, accounts: Promise<Accounts>) {
       }
       let c = state.cups[state.index[owner]];
       if (action === "join") {
+        if (state.settings?.registrationPaused) fail("disabled",503);
         register(state, owner, body, entry, now, token, privateCode,
           (a,b)=>armyGap(a.armyPower,b.armyPower)<=.15 && Math.abs(a.fortPower-b.fortPower)<=POWER_WINDOW);
       } else if (c && body.cup === c.id) {
@@ -86,6 +91,7 @@ export function mountTournaments(app: any, accounts: Promise<Accounts>) {
           if (action === "report") report(c, m, owner, body.result, now);
         }
       }
+      for(const cup of rows(state.cups))settleLeague(state,cup,now);
       return state;
     });
     let state = result.snapshot.val(), c = state?.cups?.[state?.index?.[owner]];
@@ -126,7 +132,10 @@ export function mountTournaments(app: any, accounts: Promise<Accounts>) {
       });
       await ref.child("cups/" + id + "/players/" + owner + "/granted").set(true);
     }
-    return { cup: publicCup(c, owner), events: catalog(state || {}, Date.now()) };
+    return { cup: publicCup(c, owner), events: catalog(state || {}, Date.now()),
+      registrationPaused: !!state?.settings?.registrationPaused,
+      ...(action === "leaderboard" ? { leaderboard: leaderboard(state || {},owner,body.season,Date.now()) } : {}) };
   }, { perIp: limiter, maxBody: 32_768 });
-  for (const action of ["status", "join", "ready", "report", "leave"]) route(action, action);
+  for (const action of ["status", "join", "ready", "report", "leave", "leaderboard"]) route(action, action);
+  mountTournamentAdmin(app, enabled);
 }

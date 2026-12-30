@@ -16,9 +16,9 @@ export function begin(c: Row, ids: string[], now: number) {
   for (let i = 0; i < ids.length; i += 2) c.matches["r" + c.round + "m" + i / 2] = pair(ids[i], ids[i+1], now, c.round);
   c.status = "playing";
 }
-function finish(c: Row, m: Row, winner: string, now: number) {
+function finish(c: Row, m: Row, winner: string, now: number, resolution: string) {
   if (m.status === "done") return;
-  m.status = "done"; m.winner = winner; delete m.seats;
+  m.status = "done"; m.winner = winner; m.resolution = resolution; delete m.seats;
   const loser = winner === m.a ? m.b : m.a;
   if (c.mode === "private") c.players[loser].eliminated = true;
   else c.players[loser].reward = Math.log2(c.size) - m.round === 0 ? 2 : Math.log2(c.size) - m.round === 1 ? 1 : 0;
@@ -41,7 +41,7 @@ export function advance(c: Row, now: number) {
   for (const m of rows(c.matches).filter(x => x.round === c.round)) {
     if (m.status === "done" || now < m.deadline) continue;
     if (m.status === "check_in" && !!m.ready?.a !== !!m.ready?.b) {
-      finish(c, m, m.ready?.a ? m.a : m.b, now);
+      finish(c, m, m.ready?.a ? m.a : m.b, now, "no_show");
     } else {
       // A silent/mismatched result is NOT a verified win. No arbitrary winner.
       cancel(c, now, "unresolved_match"); return;
@@ -56,10 +56,10 @@ export function report(c: Row, m: Row, id: string, result: string, now: number) 
   m.reports ||= {};
   if (m.reports[side] && m.reports[side] !== result) fail("result_already_reported");
   m.reports[side] = result;
-  if (result === "surrender") { finish(c, m, m[other], now); return; }
+  if (result === "surrender") { finish(c, m, m[other], now, "surrender"); return; }
   const theirs = m.reports[other];
   if ((result === "win" && theirs === "lose") || (result === "lose" && theirs === "win")) {
-    finish(c, m, result === "win" ? id : m[other], now);
+    finish(c, m, result === "win" ? id : m[other], now, "agreed");
   } else if (result === "draw" && theirs === "draw") {
     if (m.attempt >= 2) { cancel(c, now, "repeated_draw"); return; }
     Object.assign(m, { status: "check_in", deadline: now + CHECK_IN, attempt: m.attempt + 1 });
