@@ -1,5 +1,5 @@
 // Firebase-persisted, free-entry knockout cups. ArenaMatchRoom is deliberately unchanged.
-import { randomUUID, randomInt } from "node:crypto";
+import { randomUUID, randomInt, randomBytes } from "node:crypto";
 import { matchMaker } from "@colyseus/core";
 import { cleanEntry, armyPowerOf, armyGap, ARENA_PROTO, POWER_WINDOW } from "../ArenaQueueRoom.ts";
 import { adminDatabase } from "../firebaseAdmin.ts";
@@ -7,6 +7,7 @@ import { jsonRoute, makeLimiter } from "../http.ts";
 import type { Accounts } from "../account/Account.ts";
 
 import { REWARDS, WAIT, CHECK_IN, MATCH, RETAIN, rows, fail, active, begin, cancel, advance, report, type Row } from "./Bracket.ts";
+import { register, leaveWaiting, tickCup, catalog, MODE } from "./TournamentModes.ts";
 const CONFIG_URL = "https://rexogame.com/app_config/fort_conquer.json";
 let flag = false, checkedAt = 0;
 async function enabled() {
@@ -37,10 +38,10 @@ function publicCup(c: Row, id: string) {
   const match = rows(c.matches).find(m => m.round === c.round && (m.a === id || m.b === id) && m.status !== "done");
   const key = match ? Object.keys(c.matches).find(k => c.matches[k] === match) : null;
   const side = match?.a === id ? "a" : "b";
-  return { id: c.id, size: c.size, status: c.status, count: rows(c.players).length, round: c.round || 0,
+  return { id: c.id, size: c.size, mode: c.mode || MODE.quick, title: c.title || null, startsAt: c.startsAt || null, code: c.mode === MODE.private ? c.code : null, eliminated: !!me.eliminated, status: c.status, count: rows(c.players).length, round: c.round || 0,
     deadline: match?.deadline || c.deadline, reason: c.reason || null,
     reward: me.reward == null ? null : REWARDS[me.reward], champion: c.champion === id,
-    matches, match: match && me.reward == null ? { key, status: match.status, attempt: match.attempt,
+    matches, match: match && me.reward == null && !me.eliminated ? { key, status: match.status, attempt: match.attempt,
       ready: !!match.ready?.[side], reported: !!match.reports?.[side],
       opponent: c.players[match[side === "a" ? "b" : "a"]].entry.name,
       ...(match.status === "playing" && !match.reports?.[side] ? { seat: match.seats?.[side], node: match.node, roomId: match.roomId, side } : {})
@@ -56,14 +57,13 @@ export function mountTournaments(app: any, accounts: Promise<Accounts>) {
     const now = Date.now(), token = randomUUID(), allowed = action === "join" ? await enabled() : true;
     if (!allowed) fail("disabled", 503);
     const entry = action === "join" ? entryOf(body.entry) : null;
-    const size = Number(body.size);
-    if (action === "join" && ![4, 8].includes(size)) fail("bad_size", 400);
+    const privateCode = randomBytes(4).toString("hex").slice(0,6).toUpperCase();
     const result = await ref.transaction((raw: any) => {
       const state = raw || {}; state.cups ||= {}; state.index ||= {};
       // Prune only completed/cancelled history after one week. Reward grants
       // are persisted separately and are never overwritten by a retry.
       for (const c of rows(state.cups)) {
-        advance(c, now);
+        tickCup(c, now);
         if (c.ended && now - c.ended > RETAIN && rows(c.players).every(p => p.reward == null || p.granted)) {
           for (const id of Object.keys(c.players)) if (state.index[id] === c.id) delete state.index[id];
           delete state.cups[c.id];
@@ -71,19 +71,12 @@ export function mountTournaments(app: any, accounts: Promise<Accounts>) {
       }
       let c = state.cups[state.index[owner]];
       if (action === "join") {
-        if (c && (active(c) && c.players[owner].reward == null || c.players[owner].reward != null && !c.players[owner].granted)) return state;
-        c = rows(state.cups).find(x => x.status === "waiting" && x.size === size &&
-          rows(x.players).length < size && rows(x.players).every(p =>
-            armyGap(entry!.armyPower, p.entry.armyPower) <= .15 && Math.abs(entry!.fortPower - p.entry.fortPower) <= POWER_WINDOW));
-        if (!c) c = state.cups[token] = { id: token, size, status: "waiting", deadline: now + WAIT, players: {} };
-        c.players[owner] = { entry, profile: Math.max(1, Math.min(9999, Math.floor(Number(body.profile) || 1))) };
-        state.index[owner] = c.id;
-        if (rows(c.players).length === size) begin(c, Object.keys(c.players), now);
+        register(state, owner, body, entry, now, token, privateCode,
+          (a,b)=>armyGap(a.armyPower,b.armyPower)<=.15 && Math.abs(a.fortPower-b.fortPower)<=POWER_WINDOW);
       } else if (c && body.cup === c.id) {
         const m = c.matches?.[body.match];
         if (action === "leave" && c.status === "waiting") {
-          delete c.players[owner]; delete state.index[owner];
-          if (!rows(c.players).length) delete state.cups[c.id];
+          leaveWaiting(state,c,owner,now);
         }
         if (c.status === "playing" && m?.round === c.round && [m.a, m.b].includes(owner) && m.attempt === body.attempt) {
           if (action === "ready" && m.status === "check_in") {
@@ -133,7 +126,7 @@ export function mountTournaments(app: any, accounts: Promise<Accounts>) {
       });
       await ref.child("cups/" + id + "/players/" + owner + "/granted").set(true);
     }
-    return { cup: publicCup(c, owner) };
+    return { cup: publicCup(c, owner), events: catalog(state || {}, Date.now()) };
   }, { perIp: limiter, maxBody: 32_768 });
   for (const action of ["status", "join", "ready", "report", "leave"]) route(action, action);
 }

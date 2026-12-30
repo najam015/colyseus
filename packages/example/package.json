@@ -17,7 +17,7 @@
     "test:presence": "tsx scripts/presence.ts",
     "test:account": "tsx scripts/account.ts",
     "test:referral": "tsx scripts/referral.ts",
-    "test:tournaments": "tsx --test scripts/tournament.test.ts"
+    "test:tournaments": "tsx --test scripts/tournament*.test.ts"
   },
   "dependencies": {
     "@colyseus/core": "workspace:^",
