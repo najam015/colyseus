@@ -1,3 +1,4 @@
+import { seasonOf } from "./Leagues.ts";
 import { active, begin, cancel, advance, fail, rows, WAIT, type Row } from "./Bracket.ts";
 
 export const REGISTRATION_MS = 15 * 60_000;
@@ -83,6 +84,7 @@ export function register(state: Row, owner: string, body: Row, entry: Row, now: 
       c=state.cups[id]={id,size,mode,code:privateCode,host:owner,status:"waiting",deadline:now+PRIVATE_WAIT,players:{}};
     }
   } else fail("bad_mode",400);
+  c.season ||= seasonOf(c.startsAt || now);
   c.players ||= {};
   c.players[owner] = { entry, profile: Math.max(1, Math.min(9999, Math.floor(Number(body.profile) || 1))) };
   state.index[owner] = c.id;
